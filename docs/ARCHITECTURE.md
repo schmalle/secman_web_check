@@ -115,7 +115,7 @@ Paths in this table are relative to the repository root.
 | `src/cli.py` | Typer commands, validation, progress, output and adapter ordering | `test_cli.py` |
 | `src/coverage.py` | Versioned manifests, catalogue/detector revisions and check outcomes | Architecture remediation tests |
 | `src/traffic.py` | Run/origin admission, cancellation, shared limits and leases | `test_traffic.py` |
-| `src/tls_transport.py` | Per-socket SSLyze pinning, DNS validation and admission | `test_tls_policy.py` |
+| `src/tls_transport.py` | Per-socket TLS pinning, DNS validation and admission (SSLyze and PQC probe) | `test_tls_policy.py` |
 | `src/provider.py`, `src/provider_dns.py` | Shared provider policy, bounded requests and interruptible DNS | Agent/visual/review tests |
 | `src/api_inventory.py` | Bounded local OpenAPI and observed fetch/XHR metadata | `test_api_inventory.py` |
 | `src/browser_discovery.py` | Rendered anchors and read-only API discovery without screenshots | `test_browser_discovery.py` |
@@ -131,6 +131,7 @@ Paths in this table are relative to the repository root.
 | `src/checks/redirects.py` | Hop and blocked-redirect findings | `test_redirect_checks.py` |
 | `src/checks/active.py` | Fixed probe definitions, execution, deterministic signature matching | `test_active_checks.py` |
 | `src/tls.py` | Approved-IP SSLyze execution and translation into rules | `test_tls.py` |
+| `src/pqc.py` | Raw TLS 1.3 ClientHello probe for hybrid ML-KEM key-exchange readiness | `test_pqc.py` |
 | `src/components.py` | JS/CSS/server fingerprints, inventory sanitization, offline advisory ranges | `test_components.py` |
 | `src/crawler.py` | Origin-scoped queue, HTML/robots/sitemap discovery, literal OpenAPI GET seeds | `test_crawler.py` |
 | `src/discovery.py` | Fixed non-recursive directory/path discovery | `test_discovery.py` |

@@ -7,7 +7,7 @@ import io
 from pathlib import Path
 
 from ..models import ScanRun, public_url
-from .common import atomic_write, browser_http_label, flag_label, redirect_label
+from .common import atomic_write, browser_http_label, flag_label, pqc_label, redirect_label
 
 _COLUMNS = (
     "target",
@@ -30,6 +30,7 @@ _COLUMNS = (
     "browser_navigation_hostname",
     "browser_http",
     "browser_navigation_hops",
+    "post_quantum_tls",
 )
 
 
@@ -69,6 +70,7 @@ def write_csv(run: ScanRun, path: Path) -> Path:
                     navigation_diagnostic.hostname if navigation_diagnostic else None,
                     browser_http_label(target.browser_http),
                     " → ".join(target.browser_navigation_hops),
+                    pqc_label(target.pqc),
                 )
             )
     return atomic_write(path, output.getvalue())

@@ -6,7 +6,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ..models import ScanRun, public_url
-from .common import browser_http_label, browser_navigation_label, redirect_label
+from .common import browser_http_label, browser_navigation_label, pqc_label, redirect_label
 
 
 def render_terminal(run: ScanRun, console: Console | None = None) -> None:
@@ -24,6 +24,8 @@ def render_terminal(run: ScanRun, console: Console | None = None) -> None:
                 f"{target.coverage.pages_discovered} discovered"
             )
         output.print(f"HTTP redirect followed: {redirect_label(target.exposure)}")
+        if target.pqc is not None:
+            output.print(f"Post-quantum TLS: {pqc_label(target.pqc)}", markup=False)
         output.print(f"Browser-style HTTP: {browser_http_label(target.browser_http)}", markup=False)
         navigation = browser_navigation_label(
             target.browser_navigation_observed, target.browser_navigation_diagnostic

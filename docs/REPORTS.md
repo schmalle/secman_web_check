@@ -21,9 +21,17 @@ runId, profile, startedAt, completedAt
     ├── components[]: componentKey, category, name, version, confidence,
     │                 evidenceType, evidence, sourceUrl
     ├── javascriptAssets[]: url, sha256, sizeBytes, statusCode, truncated
+    ├── postQuantumTls: status, ip, tls13, pqGroup, preferredGroup, draftKyber,
+    │                   reason, certificateKey, certificateSignature,
+    │                   certificateQuantumVulnerable   (null for HTTP targets)
     └── findings[]: ruleId, externalId, severity, confidence, title,
                     description, recommendation, evidence, url, engine, model, createdAt
 ```
+
+The CSV `post_quantum_tls` column and the terminal/HTML "Post-quantum TLS" line hold the
+same one-line readiness summary, e.g. `Not ready · TLS 1.3 classical key exchange only
+(x25519) · certificate RSA-2048 (quantum-vulnerable)`. Filter on it to get a migration
+planning list. `postQuantumTls` is additive, so `schemaVersion` stays `1.3`.
 
 Reports contain normalized findings and sanitized stage errors. They never contain raw
 HTTP response bodies, unredacted cookie values, authorization headers, passwords, or

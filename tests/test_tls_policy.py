@@ -26,6 +26,7 @@ def test_default_tls_commands_exclude_vulnerability_probes(monkeypatch):
 
     monkeypatch.setattr("secman_web_check.tls.resolve_allowed", lambda *_args: ("1.1.1.1",))
     monkeypatch.setattr("secman_web_check.tls.Scanner", Scanner)
+    monkeypatch.setattr("secman_web_check.tls.probe_pqc", lambda *_args: None)
     target = normalize_target("https://example.com")
     TlsScanner().scan(target)
     assert captured[-1] == _INVENTORY_COMMANDS
@@ -179,8 +180,14 @@ def test_real_sslyze_certificate_handshakes_share_and_release_socket_leases(monk
             monkeypatch.setattr(
                 "secman_web_check.tls._INVENTORY_COMMANDS", {ScanCommand.CERTIFICATE_INFO}
             )
-            _, findings = TlsScanner(config, traffic=traffic).scan(target)
+            evidence, findings = TlsScanner(config, traffic=traffic).scan(target)
             assert any(item.rule_id == "WEB-TLS-CERTIFICATE-UNTRUSTED" for item in findings)
+            # The post-quantum probe dials through the same pinned, leased connector.
+            assert evidence.pqc is not None
+            assert evidence.pqc.status.value == "CLASSICAL_ONLY", evidence.pqc.reason
+            assert evidence.pqc.certificate_key == "RSA-2048"
+            assert evidence.pqc.certificate_signature == "sha256WithRSAEncryption"
+            assert any(item.rule_id == "WEB-TLS-PQC-KEX-MISSING" for item in findings)
             assert traffic.metrics()["tls"] >= 1
             assert traffic.metrics()["peak"] == 1
             assert traffic.ledger.lease_count() == 0

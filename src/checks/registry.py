@@ -453,6 +453,26 @@ _CATALOGUE = (
         "Disable weak cipher suites and prefer authenticated AEAD suites.",
     ),
     Rule(
+        "WEB-TLS-PQC-KEX-MISSING",
+        Severity.LOW,
+        "Post-quantum TLS key exchange is not supported",
+        "The endpoint negotiated no standardized hybrid ML-KEM key exchange "
+        "(X25519MLKEM768, SecP256r1MLKEM768 or SecP384r1MLKEM1024). Recorded traffic can be "
+        "decrypted later by a cryptographically relevant quantum computer "
+        "(harvest now, decrypt later).",
+        "Enable TLS 1.3 with the X25519MLKEM768 hybrid group: a post-quantum TLS policy on "
+        "AWS load balancers or CloudFront, or OpenSSL 3.5+ / BoringSSL / a current CDN "
+        "configuration elsewhere.",
+    ),
+    Rule(
+        "WEB-TLS-PQC-KEX-NOT-PREFERRED",
+        Severity.LOW,
+        "Post-quantum TLS key exchange is supported but not preferred",
+        "The endpoint accepts a hybrid ML-KEM group but selects a classical group when a "
+        "client offers both, so ordinary clients still get a quantum-vulnerable key exchange.",
+        "Put the hybrid ML-KEM group first in the server's key-exchange group preference.",
+    ),
+    Rule(
         "WEB-TLS-FALLBACK-SCSV-MISSING",
         Severity.LOW,
         "TLS fallback protection is missing",

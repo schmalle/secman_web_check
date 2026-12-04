@@ -53,6 +53,7 @@ from .models import (
     ExposureObservation,
     Finding,
     JavaScriptAsset,
+    PqcObservation,
     Reachability,
     ScanRun,
     TargetResult,
@@ -67,7 +68,7 @@ from .targets import (
     TargetError,
     normalize_target,
 )
-from .tls import TlsScanner
+from .tls import TlsScanner, pqc_executions
 from .traffic import TrafficController, traffic_run
 
 ProgressCallback = Callable[[int, int, TargetResult], None]
@@ -314,6 +315,7 @@ def scan_target(
 
     tls_failed = False
     tls_findings: tuple[Finding, ...] = ()
+    pqc: PqcObservation | None = None
     # A redirect to another host (e.g. an identity provider) is out of scope for TLS.
     tls_target = effective_target if effective_target.host == target.host else target
     try:
@@ -328,6 +330,7 @@ def scan_target(
         )
         tls_failed = bool(tls_evidence.errors)
         errors.extend(tls_evidence.errors)
+        pqc = tls_evidence.pqc
     except (AddressDenied, OSError, RuntimeError, StopIteration, ValueError):
         errors.append("TLS analysis failed")
         tls_failed = True
@@ -367,6 +370,12 @@ def scan_target(
                 "Separate TLS vulnerability opt-in" if state == "skipped" else "",
             )
         )
+    pqc_states = pqc_executions(tls_target, pqc, tls_findings)
+    executions.extend(pqc_states)
+    # SecMan resolves absent findings for complete targets; per-rule states are local only.
+    failed_pqc = next((item for item in pqc_states if item.state == "failed"), None)
+    if failed_pqc is not None and not tls_failed:
+        errors.append(f"Post-quantum TLS probe inconclusive: {failed_pqc.reason}")
     components = list(detect_components(response))
     findings.extend(
         advisory_snapshot.findings(tuple(components), target.url)
@@ -552,6 +561,7 @@ def scan_target(
         browser_navigation_diagnostic=browser_navigation_diagnostic,
         browser_navigation_hops=browser_navigation_hops,
         browser_http=browser_http,
+        pqc=pqc,
         errors=tuple(dict.fromkeys(errors)),
         complete=complete,
         started_at=started,
@@ -579,6 +589,7 @@ def _target_worker(
         else:
             result = scan_target(target, config, **options)
     except Exception:  # noqa: BLE001 - return only sanitized parent-owned failures
+        import sys, traceback; traceback.print_exc(file=sys.stderr)  # DEBUG-TEMP
         result = None
     try:
         connection.send(result)

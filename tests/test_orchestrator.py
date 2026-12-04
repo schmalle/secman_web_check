@@ -6,7 +6,13 @@ from secman_web_check.agent import AgentOptions
 from secman_web_check.config import ScannerConfig
 from secman_web_check.crawler import CrawlOptions
 from secman_web_check.http import CollectionError, HttpRequest, HttpResponseEvidence
-from secman_web_check.models import Reachability, TargetResult, TargetStatus
+from secman_web_check.models import (
+    PqcObservation,
+    PqcStatus,
+    Reachability,
+    TargetResult,
+    TargetStatus,
+)
 from secman_web_check.orchestrator import scan_all, scan_target
 from secman_web_check.targets import normalize_target
 from secman_web_check.tls import TlsEvidence
@@ -430,3 +436,34 @@ def test_an_unresolvable_hostname_is_reported_as_a_dns_failure():
     )
     assert result.status is TargetStatus.FAILED
     assert result.errors == ("Target hostname did not resolve in DNS",)
+
+
+class PqcTlsScanner:
+    def __init__(self, observation):
+        self.observation = observation
+
+    def scan(self, target):
+        from secman_web_check.tls import pqc_findings
+
+        return TlsEvidence(True, pqc=self.observation), pqc_findings(target, self.observation)
+
+
+@pytest.mark.parametrize(
+    ("status", "complete"),
+    [(PqcStatus.CLASSICAL_ONLY, True), (PqcStatus.INCONCLUSIVE, False)],
+)
+def test_inconclusive_pqc_probe_blocks_resolution_by_absence(status, complete):
+    observation = PqcObservation(status, "192.0.2.1", reason="timeout")
+    result = scan_target(
+        normalize_target("https://api.example.com/"),
+        ScannerConfig(),
+        collector=FakeCollector(b"<html></html>"),
+        tls_scanner=PqcTlsScanner(observation),
+    )
+    assert result.pqc == observation
+    # SecMan delivery resolves absent findings only for complete targets.
+    assert result.complete is complete
+    assert ("Post-quantum TLS probe inconclusive: timeout" in result.errors) is not complete
+    states = {item.check_id: item.state for item in result.coverage.executions}
+    expected = "executed-positive" if complete else "failed"
+    assert states["WEB-TLS-PQC-KEX-MISSING"] == expected

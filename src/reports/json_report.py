@@ -13,6 +13,7 @@ from ..models import (
     ExposureObservation,
     Finding,
     JavaScriptAsset,
+    PqcObservation,
     ScanRun,
     TargetResult,
     public_url,
@@ -73,6 +74,23 @@ def _exposure_document(exposure: ExposureObservation | None) -> dict[str, Any] |
     }
 
 
+def _pqc_document(pqc: PqcObservation | None) -> dict[str, Any] | None:
+    if pqc is None:
+        return None
+    return {
+        "status": pqc.status.value,
+        "ip": pqc.ip,
+        "tls13": pqc.tls13,
+        "pqGroup": pqc.pq_group,
+        "preferredGroup": pqc.preferred_group,
+        "draftKyber": pqc.draft_kyber,
+        "reason": pqc.reason,
+        "certificateKey": pqc.certificate_key,
+        "certificateSignature": pqc.certificate_signature,
+        "certificateQuantumVulnerable": pqc.certificate_quantum_vulnerable,
+    }
+
+
 def _javascript_document(asset: JavaScriptAsset) -> dict[str, Any]:
     return {
         "url": public_url(asset.url),
@@ -108,6 +126,7 @@ def _target_document(target: TargetResult) -> dict[str, Any]:
             ],
         },
         "exposure": _exposure_document(target.exposure),
+        "postQuantumTls": _pqc_document(target.pqc),
         "browserNavigationObserved": target.browser_navigation_observed,
         "browserNavigationHops": list(target.browser_navigation_hops),
         "browserHttp": (

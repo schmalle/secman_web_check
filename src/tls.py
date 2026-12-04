@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 from sslyze import (  # type: ignore[attr-defined]
     ScanCommand,
     Scanner,
@@ -19,9 +22,10 @@ from sslyze.scanner.scan_command_attempt import ScanCommandAttemptStatusEnum
 
 from .checks.registry import RULES
 from .config import ScannerConfig
-from .models import Finding
+from .models import CheckExecution, Finding, PqcObservation, PqcStatus
+from .pqc import probe_pqc
 from .targets import AddressPolicy, NormalizedTarget, resolve_allowed
-from .tls_transport import tls_connections
+from .tls_transport import PinnedConnector, pinned_connector, tls_connections
 from .traffic import TrafficController
 
 
@@ -29,6 +33,7 @@ from .traffic import TrafficController
 class TlsEvidence:
     complete: bool
     errors: tuple[str, ...] = ()
+    pqc: PqcObservation | None = None
 
 
 _INVENTORY_COMMANDS = {
@@ -64,6 +69,93 @@ def _finding(rule_id: str, target: NormalizedTarget, evidence: str) -> Finding:
     )
 
 
+def _certificate_profile(leaf: Any) -> tuple[str | None, str | None]:
+    """Leaf key and signature algorithm labels for the post-quantum inventory."""
+    oid = leaf.signature_algorithm_oid
+    signature = getattr(oid, "_name", None) or oid.dotted_string
+    try:
+        key = leaf.public_key()
+    except (UnsupportedAlgorithm, ValueError):
+        key_oid = getattr(leaf, "public_key_algorithm_oid", None)
+        return (
+            getattr(key_oid, "_name", None) or getattr(key_oid, "dotted_string", None)
+        ), signature
+    if isinstance(key, rsa.RSAPublicKey):
+        label = f"RSA-{key.key_size}"
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        label = f"EC-{key.curve.name}"
+    elif isinstance(key, ed25519.Ed25519PublicKey):
+        label = "Ed25519"
+    elif isinstance(key, ed448.Ed448PublicKey):
+        label = "Ed448"
+    elif isinstance(key, dsa.DSAPublicKey):
+        label = f"DSA-{key.key_size}"
+    else:
+        label = type(key).__name__
+    return label, signature
+
+
+def pqc_findings(target: NormalizedTarget, pqc: PqcObservation | None) -> tuple[Finding, ...]:
+    if pqc is None:
+        return ()
+    if pqc.status in {PqcStatus.CLASSICAL_ONLY, PqcStatus.NO_TLS13}:
+        evidence = pqc.reason
+        if pqc.draft_kyber:
+            evidence += "; only the withdrawn pre-standard X25519Kyber768Draft00 is accepted"
+        return (_finding("WEB-TLS-PQC-KEX-MISSING", target, f"{evidence} [{pqc.ip}]"),)
+    if pqc.preferred_group is not None and pqc.preferred_group != pqc.pq_group:
+        return (
+            _finding(
+                "WEB-TLS-PQC-KEX-NOT-PREFERRED",
+                target,
+                f"Server accepts {pqc.pq_group} but selects {pqc.preferred_group} "
+                f"when both are offered [{pqc.ip}]",
+            ),
+        )
+    return ()
+
+
+PQC_RULES = ("WEB-TLS-PQC-KEX-MISSING", "WEB-TLS-PQC-KEX-NOT-PREFERRED")
+
+
+def _pqc_state(rule_id: str, pqc: PqcObservation | None, fired: bool) -> str:
+    if pqc is None or pqc.status is PqcStatus.INCONCLUSIVE:
+        return "failed"
+    if fired:
+        return "executed-positive"
+    if (
+        rule_id == "WEB-TLS-PQC-KEX-NOT-PREFERRED"
+        and pqc.status in {PqcStatus.PQ_PREFERRED, PqcStatus.PQ_SUPPORTED}
+        and pqc.preferred_group is None
+    ):
+        return "failed"
+    return "executed-negative"
+
+
+def pqc_executions(
+    target: NormalizedTarget, pqc: PqcObservation | None, findings: tuple[Finding, ...]
+) -> tuple[CheckExecution, ...]:
+    """Per-rule states, so an inconclusive probe can never resolve a finding by absence."""
+    executions = []
+    for rule_id in PQC_RULES:
+        matched = [item for item in findings if item.rule_id == rule_id]
+        state = (
+            "unsupported" if target.scheme != "https" else _pqc_state(rule_id, pqc, bool(matched))
+        )
+        executions.append(
+            CheckExecution(
+                rule_id,
+                target.url,
+                state,
+                tuple(identifier for item in matched for identifier in item.evidence_ids),
+                (pqc.reason if pqc is not None else "TLS analysis failed")
+                if state == "failed"
+                else "",
+            )
+        )
+    return tuple(executions)
+
+
 def _trace_summary(trace: Any) -> str | None:
     if trace is None:
         return None
@@ -91,6 +183,8 @@ class TlsScanner:
         if target.scheme != "https":
             return TlsEvidence(True), ()
         addresses = resolve_allowed(target, AddressPolicy.from_config(self.config))
+        connector = pinned_connector(target, self.config, self.traffic)
+        pqc = self._probe_pqc(target, addresses[0], connector)
         location = ServerNetworkLocation(
             hostname=target.host,
             port=target.port or 443,
@@ -102,7 +196,10 @@ class TlsScanner:
             network_timeout=max(1, math.ceil(self.config.connect_timeout_seconds)),
             network_max_retries=3,
         )
-        with tls_connections(target, self.config, self.traffic), warnings.catch_warnings():
+        with (
+            tls_connections(target, self.config, self.traffic, connector),
+            warnings.catch_warnings(),
+        ):
             warnings.filterwarnings(
                 "ignore",
                 message="Parsed a serial number which wasn't positive.*",
@@ -123,11 +220,27 @@ class TlsScanner:
             )
             result = next(scanner.get_results())
         if result.scan_result is None:
-            return TlsEvidence(False, (_connectivity_error(result),)), ()
-        return self._translate(target, result.scan_result)
+            return (
+                TlsEvidence(False, (_connectivity_error(result),), pqc),
+                pqc_findings(target, pqc),
+            )
+        evidence, findings = self._translate(target, result.scan_result, pqc)
+        return evidence, findings + pqc_findings(target, pqc)
+
+    def _probe_pqc(
+        self, target: NormalizedTarget, ip: str, connector: PinnedConnector
+    ) -> PqcObservation:
+        try:
+            ipaddress.ip_address(target.host.strip("[]"))
+            server_name = None  # SNI never carries an IP literal (RFC 6066)
+        except ValueError:
+            server_name = target.host
+        port = target.port or 443
+        timeout = self.config.connect_timeout_seconds
+        return probe_pqc(lambda: connector(target.host, ip, port, timeout), server_name, ip)
 
     def _translate(
-        self, target: NormalizedTarget, attempts: Any
+        self, target: NormalizedTarget, attempts: Any, pqc: PqcObservation | None = None
     ) -> tuple[TlsEvidence, tuple[Finding, ...]]:
         errors: list[str] = []
         findings: list[Finding] = []
@@ -208,6 +321,9 @@ class TlsScanner:
                 )
             if deployment.received_certificate_chain:
                 leaf = deployment.received_certificate_chain[0]
+                if pqc is not None:
+                    key_label, signature = _certificate_profile(leaf)
+                    pqc = replace(pqc, certificate_key=key_label, certificate_signature=signature)
                 expires = leaf.not_valid_after_utc
                 now = datetime.now(UTC)
                 if expires <= now:
@@ -291,7 +407,7 @@ class TlsScanner:
             findings.append(_finding("WEB-TLS-ROBOT", target, "ROBOT oracle detected"))
 
         unique = {finding.external_id: finding for finding in findings}
-        return TlsEvidence(not errors, tuple(errors)), tuple(unique.values())
+        return TlsEvidence(not errors, tuple(errors), pqc), tuple(unique.values())
 
 
-__all__ = ["TlsEvidence", "TlsScanner"]
+__all__ = ["PQC_RULES", "TlsEvidence", "TlsScanner", "pqc_executions", "pqc_findings"]

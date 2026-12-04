@@ -6,7 +6,13 @@ from html import escape
 from pathlib import Path
 
 from ..models import ScanRun, public_url
-from .common import atomic_write, browser_http_label, browser_navigation_label, redirect_label
+from .common import (
+    atomic_write,
+    browser_http_label,
+    browser_navigation_label,
+    pqc_label,
+    redirect_label,
+)
 
 
 def write_html(run: ScanRun, path: Path) -> Path:
@@ -87,6 +93,7 @@ def write_html(run: ScanRun, path: Path) -> Path:
             f"<p>Status: <strong>{escape(target.status.value)}</strong></p>"
             f"<p>HTTP redirect followed: <strong>{redirect_label(target.exposure)}</strong></p>"
             f"<p>Browser-style HTTP: <strong>{escape(browser_http_label(target.browser_http))}</strong></p>"
+            f"<p>Post-quantum TLS: <strong>{escape(pqc_label(target.pqc))}</strong></p>"
             "<p>Browser navigation after load: "
             f"<strong>{escape(navigation)}</strong></p>"
             f"{browser_hops}"

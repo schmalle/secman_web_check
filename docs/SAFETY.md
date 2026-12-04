@@ -7,7 +7,9 @@ authorized SecMan subject. `--crawl` is required to follow links from that initi
 ## Default passive behavior
 
 Without `--active`, each target receives a bounded `GET` plus a bounded request to
-`/.well-known/security.txt`. HTTPS targets also receive bounded certificate/protocol TLS inventory. Heartbleed,
+`/.well-known/security.txt`. HTTPS targets also receive bounded certificate/protocol TLS inventory, plus at most four
+ordinary TLS 1.3 ClientHellos for post-quantum key-exchange readiness. Each of these
+probes is closed after the server's first handshake message (see `CHECKS.md`). Heartbleed,
 ROBOT, CCS injection, renegotiation and fallback probes require `--tls-vulnerabilities`;
 `--active` independently controls HTTP probes.
 The HTTP collector:

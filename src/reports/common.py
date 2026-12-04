@@ -6,7 +6,13 @@ import os
 import tempfile
 from pathlib import Path
 
-from ..models import BrowserHttpObservation, BrowserNavigationDiagnostic, ExposureObservation
+from ..models import (
+    BrowserHttpObservation,
+    BrowserNavigationDiagnostic,
+    ExposureObservation,
+    PqcObservation,
+    PqcStatus,
+)
 
 _FLAG_LABELS = {True: "Yes", False: "No", None: "Unknown"}
 
@@ -17,6 +23,28 @@ def flag_label(value: bool | None) -> str:
 
 def redirect_label(exposure: ExposureObservation | None) -> str:
     return flag_label(exposure.redirect_followed if exposure is not None else None)
+
+
+def pqc_label(pqc: PqcObservation | None) -> str:
+    """One-line post-quantum readiness summary for humans and the CSV planning column."""
+    if pqc is None:
+        return "Not checked"
+    if pqc.status is PqcStatus.PQ_PREFERRED:
+        label = f"Ready · {pqc.pq_group} preferred"
+    elif pqc.status is PqcStatus.PQ_SUPPORTED:
+        chosen = pqc.preferred_group or "unknown"
+        label = f"Partial · {pqc.pq_group} accepted, {chosen} preferred"
+    elif pqc.status is PqcStatus.CLASSICAL_ONLY:
+        label = f"Not ready · TLS 1.3 classical key exchange only ({pqc.preferred_group})"
+    elif pqc.status is PqcStatus.NO_TLS13:
+        label = "Not ready · TLS 1.3 not supported"
+    else:
+        label = f"Inconclusive · {pqc.reason}"
+    if pqc.certificate_key:
+        label += f" · certificate {pqc.certificate_key}"
+        if pqc.certificate_quantum_vulnerable:
+            label += " (quantum-vulnerable)"
+    return label
 
 
 def browser_navigation_label(
