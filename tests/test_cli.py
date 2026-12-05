@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from typer.testing import CliRunner
 
 from secman_web_check.cli import _push_to_secman, app
@@ -435,3 +436,63 @@ def test_progress_lines_are_never_wrapped_in_logs(monkeypatch, tmp_path):
     assert len(progress) == 1
     assert progress[0].rstrip().endswith("s")
     assert host in progress[0]
+
+
+def _pqc_run(targets, _config, progress=None, pqc_only=False, **_options):
+    from secman_web_check.models import PqcObservation, PqcStatus
+
+    assert pqc_only
+    statuses = (PqcStatus.PQ_PREFERRED, PqcStatus.CLASSICAL_ONLY)
+    results = tuple(
+        TargetResult(
+            target,
+            TargetStatus.SUCCESS,
+            pqc=PqcObservation(status, "192.0.2.1", preferred_group="x25519"),
+            complete=False,
+        )
+        for target, status in zip(targets, statuses, strict=False)
+    )
+    if progress is not None:
+        for completed, result in enumerate(results, 1):
+            progress(completed, len(results), result)
+    now = datetime.now(UTC)
+    return ScanRun("00000000-0000-4000-8000-000000000003", results, now, now, profile="pqc-only")
+
+
+def test_pqc_only_is_forwarded_and_summary_replaces_the_target_report(monkeypatch, tmp_path):
+    monkeypatch.setattr("secman_web_check.cli.scan_all", _pqc_run)
+    targets = tmp_path / "targets.txt"
+    targets.write_text("a.example\nb.example\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            "scan",
+            "--targets-file",
+            str(targets),
+            "--pqc-only",
+            "--summary",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--format",
+            "terminal",
+            "--fail-on",
+            "none",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Scan summary" in result.output
+    assert "Post-quantum TLS readiness" in result.output
+    assert "Ready" in result.output and "Not ready" in result.output
+    # Neither per-target progress lines nor per-target report blocks are printed.
+    assert "[1/2]" not in result.output
+    assert "HTTP redirect followed" not in result.output
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--active"], ["--crawl"], ["--push-to-secman"], ["--scan-mode", "visual"]],
+)
+def test_pqc_only_rejects_other_scan_opt_ins_and_secman_upload(extra):
+    result = runner.invoke(app, ["scan", "example.com", "--pqc-only", *extra])
+    assert result.exit_code == 2
+    assert "--pqc-only" in result.output

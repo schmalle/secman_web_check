@@ -467,3 +467,80 @@ def test_inconclusive_pqc_probe_blocks_resolution_by_absence(status, complete):
     states = {item.check_id: item.state for item in result.coverage.executions}
     expected = "executed-positive" if complete else "failed"
     assert states["WEB-TLS-PQC-KEX-MISSING"] == expected
+
+
+class ReadinessOnlyTlsScanner:
+    def __init__(self, observation):
+        self.observation = observation
+
+    def probe_readiness(self, _target):
+        return self.observation
+
+    def scan(self, _target):  # pragma: no cover - the PQC-only path must never run SSLyze
+        raise AssertionError("full TLS scan must not run in PQC-only mode")
+
+
+@pytest.mark.parametrize(
+    ("status", "rule", "target_status"),
+    [
+        (PqcStatus.PQ_PREFERRED, None, TargetStatus.SUCCESS),
+        (PqcStatus.CLASSICAL_ONLY, "WEB-TLS-PQC-KEX-MISSING", TargetStatus.SUCCESS),
+        (PqcStatus.INCONCLUSIVE, None, TargetStatus.PARTIAL),
+    ],
+)
+def test_pqc_only_scan_runs_only_the_readiness_probe(status, rule, target_status):
+    from secman_web_check.orchestrator import scan_pqc_target
+
+    observation = PqcObservation(
+        status,
+        "192.0.2.1",
+        pq_group="X25519MLKEM768",
+        preferred_group="X25519MLKEM768",
+        reason="timeout",
+    )
+    result = scan_pqc_target(
+        normalize_target("https://api.example.com/"),
+        ScannerConfig(),
+        tls_scanner=ReadinessOnlyTlsScanner(observation),
+    )
+    assert result.pqc == observation
+    assert result.status is target_status
+    assert [item.rule_id for item in result.findings] == ([rule] if rule else [])
+    # Only two rules ran, so the result must never resolve other findings by absence.
+    assert result.complete is False
+    assert {item.check_id for item in result.coverage.executions} == {
+        "WEB-TLS-PQC-KEX-MISSING",
+        "WEB-TLS-PQC-KEX-NOT-PREFERRED",
+    }
+
+
+def test_pqc_only_scan_rejects_plain_http_and_denied_addresses():
+    from secman_web_check.orchestrator import scan_pqc_target
+    from secman_web_check.targets import AddressDenied
+
+    http = scan_pqc_target(normalize_target("http://example.com/"), ScannerConfig())
+    assert http.status is TargetStatus.FAILED
+    assert http.errors == ("Post-quantum TLS readiness requires an HTTPS target",)
+
+    class Denied:
+        def probe_readiness(self, _target):
+            raise AddressDenied("target example.com resolved to a denied address")
+
+    denied = scan_pqc_target(
+        normalize_target("https://example.com/"), ScannerConfig(), tls_scanner=Denied()
+    )
+    assert denied.status is TargetStatus.FAILED
+    assert denied.errors == ("Post-quantum TLS probe failed or target address was denied",)
+
+
+def test_pqc_only_batch_uses_the_pqc_worker_and_profile(monkeypatch):
+    seen = []
+
+    def fake_bounded(target, _config, **options):
+        seen.append(options.get("_operation"))
+        return TargetResult(target, TargetStatus.SUCCESS)
+
+    monkeypatch.setattr("secman_web_check.orchestrator._bounded_scan_target", fake_bounded)
+    run = scan_all((normalize_target("https://example.com"),), ScannerConfig(), pqc_only=True)
+    assert seen == ["pqc"]
+    assert run.profile == "pqc-only"

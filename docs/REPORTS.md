@@ -4,6 +4,8 @@ Use repeatable `--format` options or `--format all`. Files are written atomicall
 `--output-dir` with the collision-safe run ID in their names.
 
 - `terminal`: human-readable per-target status, exposure, components, incomplete stages, and findings.
+  With `--summary` it is replaced by an aggregate block: targets by status, findings by
+  severity, post-quantum readiness counts, and affected-target counts per rule.
 - `json`: versioned machine document with `schemaVersion: "1.3"`.
 - `sarif`: SARIF `2.1.0` with stable rule IDs, target URLs, and external fingerprints.
 - `html`: self-contained, accessible, escaped, script-free report with a restrictive CSP.

@@ -34,7 +34,7 @@ from .external_scanners import SUPPORTED_SCANNERS
 from .intelligence import load_snapshot, update_snapshot
 from .models import ScanRun, Severity, TargetResult, TargetStatus, public_url
 from .orchestrator import scan_all
-from .reports import render_terminal, write_csv, write_html, write_json, write_sarif
+from .reports import render_summary, render_terminal, write_csv, write_html, write_json, write_sarif
 from .reports.common import atomic_write
 from .reports.compare import compare_reports
 from .secman import (
@@ -87,7 +87,8 @@ _STATUS_STYLES = {
 class _ScanProgress:
     """One scan phase on stderr: start line, live bar, and a line per finished target."""
 
-    def __init__(self, label: str, total: int, details: str) -> None:
+    def __init__(self, label: str, total: int, details: str, *, quiet: bool = False) -> None:
+        self._quiet = quiet
         noun = "target" if total == 1 else "targets"
         error_console.print(f"[bold]{label}:[/bold] {total} {noun} ({details})")
         self._progress = Progress(
@@ -104,6 +105,9 @@ class _ScanProgress:
         self._progress.start()
 
     def __call__(self, completed: int, total: int, result: TargetResult) -> None:
+        if self._quiet:
+            self._progress.update(self._task, completed=completed, total=total)
+            return
         duration = (result.completed_at - result.started_at).total_seconds()
         style = _STATUS_STYLES.get(result.status, "white")
         self._progress.console.print(
@@ -123,11 +127,15 @@ def _database() -> tuple[MariaDbStore, Any]:
     return MariaDbStore(connection), connection
 
 
-def _write_reports(run: ScanRun, formats: tuple[str, ...], output_dir: Path) -> None:
+def _write_reports(
+    run: ScanRun, formats: tuple[str, ...], output_dir: Path, *, summary: bool = False
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     if not output_dir.is_dir():
         raise ValueError("output directory is not a directory")
-    if "terminal" in formats:
+    if summary:
+        render_summary(run, console)
+    elif "terminal" in formats:
         render_terminal(run, console)
     # Every run gets a CSV export with one line per finding, whatever --format says.
     path = write_csv(run, output_dir / f"{run.run_id}.csv")
@@ -433,6 +441,20 @@ def scan(
             help="Opt in to TLS vulnerability probes beyond certificate/protocol inventory.",
         ),
     ] = False,
+    pqc_only: Annotated[
+        bool,
+        typer.Option(
+            "--pqc-only",
+            help="Only probe post-quantum TLS key-exchange readiness; no HTTP checks.",
+        ),
+    ] = False,
+    summary: Annotated[
+        bool,
+        typer.Option(
+            "--summary",
+            help="Print aggregate counts instead of per-target results and progress lines.",
+        ),
+    ] = False,
     browser_discovery: Annotated[
         bool,
         typer.Option(
@@ -543,6 +565,27 @@ def scan(
     ):
         raise typer.BadParameter(
             "--allowed-origin requires crawl, script inventory, browser checks or visual mode"
+        )
+    if pqc_only and (
+        scan_mode != "security"
+        or active
+        or dirbuster
+        or selected_scanners
+        or crawl
+        or ai_agent
+        or javascript_inventory
+        or browser_discovery
+        or browser_redirects
+        or tls_vulnerabilities
+        or advisory_db
+        or api_spec is not None
+        or allowed_origins
+        or llm_review
+        or push_to_secman
+    ):
+        # A PQC-only snapshot would let SecMan resolve every other finding by absence.
+        raise typer.BadParameter(
+            "--pqc-only cannot be combined with other scan opt-ins, visual mode or SecMan upload"
         )
     if browser_discovery and browser_redirects:
         raise typer.BadParameter("Use either --browser-discovery or --browser-redirects")
@@ -694,13 +737,26 @@ def scan(
             # Redirect destinations have no SecMan subject, so subject-bound runs skip them.
             follow_redirects = not (push_to_secman or targets_from_secman)
             security_progress = _ScanProgress(
-                "Security scan",
+                "Post-quantum TLS scan" if pqc_only else "Security scan",
                 len(targets),
                 f"concurrency {scan_config.concurrency}, "
-                f"{'active' if scan_config.active else 'passive'} mode",
+                + (
+                    "readiness probe only"
+                    if pqc_only
+                    else f"{'active' if scan_config.active else 'passive'} mode"
+                ),
+                quiet=summary,
             )
             try:
-                if (
+                if pqc_only:
+                    security_run = scan_all(
+                        targets,
+                        scan_config,
+                        progress=security_progress,
+                        traffic=traffic,
+                        pqc_only=True,
+                    )
+                elif (
                     browser_options is not None
                     or snapshot is not None
                     or dirbuster
@@ -745,6 +801,7 @@ def scan(
                 len(targets),
                 f"concurrency {scan_config.concurrency}, "
                 f"vision analysis {'on' if visual_options.analyze else 'off'}",
+                quiet=summary,
             )
             try:
                 visual_run = scan_visual_all(
@@ -763,7 +820,7 @@ def scan(
         if run is None:  # pragma: no cover - guarded by scan_mode validation
             raise typer.Exit(2)
         if llm_review:
-            _write_reports(run, requested, output_dir)
+            _write_reports(run, requested, output_dir, summary=summary)
             try:
                 if review_options is None:  # pragma: no cover - initialized with llm_review
                     raise RuntimeError("system review configuration is unavailable")
@@ -781,7 +838,7 @@ def scan(
             result.status in {TargetStatus.PARTIAL, TargetStatus.FAILED} for result in run.targets
         )
         try:
-            _write_reports(run, requested, output_dir)
+            _write_reports(run, requested, output_dir, summary=summary)
             if push_to_secman:
                 _write_reports(run, ("json",), output_dir)
             if (

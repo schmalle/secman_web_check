@@ -158,6 +158,17 @@ Scan the example target list and write every format:
   --fail-on medium
 ```
 
+Check only post-quantum TLS readiness for a host list and print just the aggregate
+summary (no HTTP checks, no per-target output):
+
+```bash
+./scripts/scan-list.sh --pqc-only --summary "$HOME/hosts.txt" -- --fail-on none
+```
+
+`--pqc-only` and `--summary` are also scanner options (`secman-web-check scan
+--pqc-only --summary ...`); `--summary` works with every scan. PQC-only runs cannot be
+uploaded to SecMan. See [CLI reference](docs/CLI.md#post-quantum-readiness-only-and-summary-output).
+
 Run the documented active probe allowlist:
 
 ```bash
@@ -287,7 +298,8 @@ While a scan runs, progress goes to stderr: one phase line per scan pass (`Secur
 scan` / `Visual scan`) followed by one line per finished target with its status,
 finding and error counts, and duration. Interactive terminals additionally show a live
 progress bar. Reports stay on stdout and in the output directory, so piping stdout
-remains clean.
+remains clean. With `--summary`, the per-target lines and the per-target terminal report
+are replaced by one aggregate summary block on stdout.
 
 `--format` is repeatable and accepts `terminal`, `json`, `sarif`, `html`, or `all`.
 Terminal is the default. JSON uses schema version `1.3`; SARIF uses version `2.1.0`;

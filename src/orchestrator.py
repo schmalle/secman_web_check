@@ -54,6 +54,7 @@ from .models import (
     Finding,
     JavaScriptAsset,
     PqcObservation,
+    PqcStatus,
     Reachability,
     ScanRun,
     TargetResult,
@@ -68,7 +69,7 @@ from .targets import (
     TargetError,
     normalize_target,
 )
-from .tls import TlsScanner, pqc_executions
+from .tls import TlsScanner, pqc_executions, pqc_findings
 from .traffic import TrafficController, traffic_run
 
 ProgressCallback = Callable[[int, int, TargetResult], None]
@@ -569,6 +570,58 @@ def scan_target(
     )
 
 
+def scan_pqc_target(
+    target: NormalizedTarget,
+    config: ScannerConfig,
+    *,
+    tls_scanner: TlsScanner | None = None,
+    traffic: TrafficController | None = None,
+) -> TargetResult:
+    """Probe only post-quantum TLS key-exchange readiness; no HTTP or SSLyze traffic."""
+    started = datetime.now(UTC)
+    if target.scheme != "https":
+        return TargetResult(
+            target=target,
+            status=TargetStatus.FAILED,
+            coverage=CoverageSummary(executions=pqc_executions(target, None, ())),
+            errors=("Post-quantum TLS readiness requires an HTTPS target",),
+            complete=False,
+            started_at=started,
+            completed_at=datetime.now(UTC),
+        )
+    tls = tls_scanner if tls_scanner is not None else TlsScanner(config, traffic=traffic)
+    try:
+        pqc = tls.probe_readiness(target)
+    except (OSError, RuntimeError, ValueError):  # AddressDenied is a ValueError
+        return TargetResult(
+            target=target,
+            status=TargetStatus.FAILED,
+            coverage=CoverageSummary(executions=pqc_executions(target, None, ())),
+            errors=("Post-quantum TLS probe failed or target address was denied",),
+            complete=False,
+            started_at=started,
+            completed_at=datetime.now(UTC),
+        )
+    findings = pqc_findings(target, pqc)
+    errors = (
+        (f"Post-quantum TLS probe inconclusive: {pqc.reason}",)
+        if pqc.status is PqcStatus.INCONCLUSIVE
+        else ()
+    )
+    return TargetResult(
+        target=target,
+        status=TargetStatus.PARTIAL if errors else TargetStatus.SUCCESS,
+        findings=findings,
+        coverage=CoverageSummary(executions=pqc_executions(target, pqc, findings)),
+        pqc=pqc,
+        errors=errors,
+        # Only the PQC rules ran: SecMan must never resolve other findings by absence.
+        complete=False,
+        started_at=started,
+        completed_at=datetime.now(UTC),
+    )
+
+
 def _target_worker(
     connection: Any, target: NormalizedTarget, config: ScannerConfig, options: dict[str, Any]
 ) -> None:
@@ -578,7 +631,9 @@ def _target_worker(
     result: TargetResult | None = None
     try:
         operation = options.pop("_operation", "security")
-        if operation == "visual":
+        if operation == "pqc":
+            result = scan_pqc_target(target, config, **options)
+        elif operation == "visual":
             import asyncio
 
             from .visual import _scan_visual_async
@@ -702,11 +757,13 @@ def scan_all(
     api_operations: tuple[ApiOperation, ...] = (),
     advisory_snapshot: AdvisorySnapshot | None = None,
     follow_external_redirects: bool = False,
+    pqc_only: bool = False,
 ) -> ScanRun:
     """Scan a bounded target list concurrently without cancelling sibling targets.
 
     With ``follow_external_redirects``, every other host the targets finally redirected
-    to is scanned once afterwards, however many targets redirected to it.
+    to is scanned once afterwards, however many targets redirected to it. ``pqc_only``
+    replaces the whole security scan with the post-quantum TLS readiness probe.
     """
     if traffic is None:
         with traffic_run(config) as shared:
@@ -726,6 +783,7 @@ def scan_all(
                 api_operations=api_operations,
                 advisory_snapshot=advisory_snapshot,
                 follow_external_redirects=follow_external_redirects,
+                pqc_only=pqc_only,
             )
     started = datetime.now(UTC)
     pending: list[NormalizedTarget] = list(targets)
@@ -736,7 +794,11 @@ def scan_all(
         offset = len(results) - len(batch)
         future_indexes = {}
         for index, target in enumerate(batch, start=offset):
-            if (
+            if pqc_only:
+                future = executor.submit(
+                    _bounded_scan_target, target, config, traffic=traffic, _operation="pqc"
+                )
+            elif (
                 browser_options is not None
                 or bool(api_operations)
                 or advisory_snapshot is not None
@@ -815,7 +877,7 @@ def scan_all(
         else config.concurrency
     )
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        if run_batch(executor, tuple(targets)) and follow_external_redirects:
+        if run_batch(executor, tuple(targets)) and follow_external_redirects and not pqc_only:
             extra = external_redirect_targets(targets, results)
             if extra:
                 pending.extend(extra)
@@ -828,6 +890,7 @@ def scan_all(
         completed_at=datetime.now(UTC),
         manifest_json=manifest(
             config,
+            pqcOnly=pqc_only,
             javascript=javascript,
             dirbuster=dirbuster,
             scriptOrigins=sorted(script_origins),
@@ -873,7 +936,9 @@ def scan_all(
                 "maxCalls": agent_options.max_calls,
             },
         ),
-        profile="security:"
+        profile="pqc-only"
+        if pqc_only
+        else "security:"
         + (
             ",".join(
                 name
@@ -899,4 +964,4 @@ def scan_all(
     )
 
 
-__all__ = ["ProgressCallback", "scan_all", "scan_target"]
+__all__ = ["ProgressCallback", "scan_all", "scan_pqc_target", "scan_target"]

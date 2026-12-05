@@ -227,6 +227,12 @@ class TlsScanner:
         evidence, findings = self._translate(target, result.scan_result, pqc)
         return evidence, findings + pqc_findings(target, pqc)
 
+    def probe_readiness(self, target: NormalizedTarget) -> PqcObservation:
+        """Run only the post-quantum key-exchange probe, without the SSLyze inventory."""
+        addresses = resolve_allowed(target, AddressPolicy.from_config(self.config))
+        connector = pinned_connector(target, self.config, self.traffic)
+        return self._probe_pqc(target, addresses[0], connector)
+
     def _probe_pqc(
         self, target: NormalizedTarget, ip: str, connector: PinnedConnector
     ) -> PqcObservation:

@@ -46,3 +46,47 @@ def test_proton_pass_wrapper_resolves_env_and_enables_secman_upload(tmp_path: Pa
     assert f"run --env-file {env_file} --" in recorded
     assert "secman-web-check scan example.com --fail-on none --push-to-secman" in recorded
     assert "pass://Test/SecMan/token" not in recorded
+
+
+def test_scan_list_wrapper_maps_pqc_only_and_summary_flags(tmp_path: Path) -> None:
+    calls = tmp_path / "calls.txt"
+    _executable(tmp_path / "uv", '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" > "$CALLS"\n')
+    targets = tmp_path / "targets.txt"
+    targets.write_text("example.com\n", encoding="utf-8")
+    script = Path(__file__).parents[1] / "scripts" / "scan-list.sh"
+    environment = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CALLS": str(calls),
+    }
+
+    result = subprocess.run(
+        [str(script), "--pqc-only", str(targets), "-summary", "--", "--fail-on", "none"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert calls.read_text(encoding="utf-8").split() == [
+        "run",
+        "--locked",
+        "secman-web-check",
+        "scan",
+        "--targets-file",
+        str(targets),
+        "--pqc-only",
+        "--summary",
+        "--fail-on",
+        "none",
+    ]
+
+
+def test_scan_list_wrapper_rejects_unknown_wrapper_flags(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "scripts" / "scan-list.sh"
+    result = subprocess.run(
+        [str(script), "--bogus", str(tmp_path)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 2
+    assert "usage:" in result.stderr

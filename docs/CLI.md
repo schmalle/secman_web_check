@@ -50,6 +50,8 @@ rejected. A target whose hostname has no DNS answer fails with
 | `--fail-on LEVEL` | `high` | `info`, `low`, `medium`, `high`, `critical`, or `none` |
 | `--store-db` | off | Store summaries and full JSON archive in MariaDB |
 | `--push-to-secman` | off | Upload atomic mode-specific snapshots through REST v1 |
+| `--pqc-only` | off | Run only the post-quantum TLS readiness probe; see below |
+| `--summary` | off | Print aggregate counts instead of per-target results and progress lines |
 
 Every run also writes `<run-id>.csv` to the output directory, whatever `--format` says: one
 line per finding (newlines inside a value are collapsed to spaces, and values starting with
@@ -70,6 +72,37 @@ targets are not expanded further. Runs with `--targets-from-secman` or
 ```bash
 secman-web-check scan https://example.com --format all --fail-on none
 secman-web-check scan --targets-file examples/targets.txt --strict --format json
+```
+
+### Post-quantum readiness only and summary output
+
+`--pqc-only` replaces the security scan with the post-quantum TLS key-exchange probe
+described in [CHECKS.md](CHECKS.md#post-quantum-readiness). No HTTP request, no
+`security.txt` fetch and no SSLyze inventory is made: per target, DNS is resolved and
+revalidated under the normal address policy and at most four TLS ClientHellos are sent
+to the pinned IP. Only `WEB-TLS-PQC-KEX-MISSING` and `WEB-TLS-PQC-KEX-NOT-PREFERRED` are
+evaluated. The run profile is `pqc-only`, and the certificate key/signature inventory
+stays empty because it comes from the full TLS scan. Plain-HTTP targets fail with
+`Post-quantum TLS readiness requires an HTTPS target`; an inconclusive probe marks the
+target partial (exit 2). Redirect destinations are not followed.
+
+Every target in a PQC-only run is marked incomplete, so it can never resolve other
+findings by absence. For the same reason `--pqc-only` cannot be combined with
+`--push-to-secman`, `--scan-mode visual|both`, or any other scan opt-in (`--active`,
+`--tls-vulnerabilities`, `--crawl`, `--dirbuster`, `--external-scanner`,
+`--javascript-inventory`, browser checks, `--ai-agent`, `--llm-review`, `--advisory-db`,
+`--api-spec`, `--allowed-origin`). Local reports and `--store-db` work as usual.
+
+`--summary` works with any scan. It replaces the per-target terminal report and the
+per-target stderr progress lines with one aggregate block: target counts by status,
+finding counts by severity, a post-quantum readiness table (Ready / Partial / Not ready /
+Inconclusive / Not checked) when any target was probed, and one row per rule with the
+number of affected targets. The live progress bar still shows on interactive terminals.
+The CSV export and any requested `--format` files are still written, and exit codes are
+unchanged.
+
+```bash
+secman-web-check scan --targets-file hosts.txt --pqc-only --summary --fail-on none
 ```
 
 Replace example targets with authorized systems. A default security scan makes bounded
@@ -312,8 +345,10 @@ output records corpus/evaluator revisions, TP/FP/FN/TN and class precision/recal
 false positive or missed fixture exits 1. Results characterize this synthetic corpus,
 not real-world coverage. See [EVALUATION.md](EVALUATION.md).
 
-`scan-single.sh TARGET [-- OPTIONS...]` and `scan-list.sh FILE [-- OPTIONS...]` invoke
-scans from the repository directory. Use absolute paths for outside files. The Proton
+`scan-single.sh TARGET [-- OPTIONS...]` and
+`scan-list.sh [--pqc-only] [--summary] FILE [-- OPTIONS...]` invoke scans from the
+repository directory. `scan-list.sh` forwards `--pqc-only` and `--summary` (also
+accepted as `-pqc-only` and `-summary`) to `scan`; place them before `--`. Use absolute paths for outside files. The Proton
 wrapper accepts `--env-file`, resolves `pass://` references, and always adds upload.
 The AWS wrapper accepts `--secret-id`, optional `--region`, and scan arguments after `--`;
 its allowlist includes all three AI credential families. Secret values are environment-only.

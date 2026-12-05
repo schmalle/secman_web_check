@@ -112,6 +112,10 @@ the same pinned, admitted connector that SSLyze uses:
 | `NO_TLS13` | TLS 1.2 or lower; hybrid key exchange requires TLS 1.3 | `WEB-TLS-PQC-KEX-MISSING` |
 | `INCONCLUSIVE` | Baseline refused or reset, timeout, or a protocol violation | none; both rules `failed` |
 
+`scan --pqc-only` (or `scripts/scan-list.sh --pqc-only`) runs this probe alone, without
+HTTP checks or the SSLyze inventory; see
+[CLI.md](CLI.md#post-quantum-readiness-only-and-summary-output).
+
 The finding is withheld unless the evidence is conclusive. A rejected hybrid hello
 counts only when the classical baseline was accepted on the same endpoint. Each rule
 carries its own execution state, so an inconclusive probe never resolves an open

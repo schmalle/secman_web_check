@@ -5,8 +5,59 @@ from __future__ import annotations
 from rich.console import Console
 from rich.table import Table
 
-from ..models import ScanRun, public_url
+from ..models import PqcStatus, ScanRun, Severity, TargetStatus, public_url
 from .common import browser_http_label, browser_navigation_label, pqc_label, redirect_label
+
+_PQC_BUCKETS = (
+    (PqcStatus.PQ_PREFERRED, "Ready · hybrid ML-KEM preferred"),
+    (PqcStatus.PQ_SUPPORTED, "Partial · hybrid accepted, classical preferred"),
+    (PqcStatus.CLASSICAL_ONLY, "Not ready · TLS 1.3 classical key exchange only"),
+    (PqcStatus.NO_TLS13, "Not ready · TLS 1.3 not supported"),
+    (PqcStatus.INCONCLUSIVE, "Inconclusive"),
+    (None, "Not checked"),
+)
+_SEVERITY_ORDER = tuple(reversed(Severity))
+
+
+def render_summary(run: ScanRun, console: Console | None = None) -> None:
+    """Aggregate counts only: no per-target blocks, so it stays short for long lists."""
+    output = console if console is not None else Console()
+    output.print(f"[bold]Scan summary[/bold] {run.run_id} ({run.profile})")
+    statuses = {status: 0 for status in TargetStatus}
+    for target in run.targets:
+        statuses[target.status] += 1
+    output.print(
+        f"Targets: {len(run.targets)} · "
+        + " · ".join(f"{status.value.lower()} {count}" for status, count in statuses.items())
+    )
+    severities = {severity: 0 for severity in _SEVERITY_ORDER}
+    affected: dict[str, tuple[Severity, str, set[str]]] = {}
+    for target in run.targets:
+        for finding in target.findings:
+            severities[finding.severity] += 1
+            entry = affected.setdefault(finding.rule_id, (finding.severity, finding.title, set()))
+            entry[2].add(target.target.url)
+    output.print(
+        "Findings: "
+        + " · ".join(f"{severity.value.lower()} {count}" for severity, count in severities.items())
+    )
+    if run.profile == "pqc-only" or any(target.pqc is not None for target in run.targets):
+        counts = {status: 0 for status, _label in _PQC_BUCKETS}
+        for target in run.targets:
+            counts[target.pqc.status if target.pqc is not None else None] += 1
+        readiness = Table("Post-quantum TLS readiness", "Targets")
+        for status, label in _PQC_BUCKETS:
+            readiness.add_row(label, str(counts[status]))
+        output.print(readiness)
+    if affected:
+        rules = Table("Severity", "Rule", "Finding", "Targets")
+        ranked = sorted(
+            affected.items(),
+            key=lambda item: (_SEVERITY_ORDER.index(item[1][0]), -len(item[1][2]), item[0]),
+        )
+        for rule_id, (severity, title, urls) in ranked:
+            rules.add_row(severity.value, rule_id, title, str(len(urls)))
+        output.print(rules)
 
 
 def render_terminal(run: ScanRun, console: Console | None = None) -> None:
