@@ -23,6 +23,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from . import crtsh
 from .agent import AgentOptions
 from .api_inventory import openapi_inventory
 from .browser_discovery import BrowserDiscoveryOptions
@@ -45,7 +46,15 @@ from .secman import (
 )
 from .storage import DatabaseSettings, MariaDbStore, StorageError, connect_database
 from .system_review import ReviewOptions, default_prompt_path, load_prompt, review_run
-from .targets import NormalizedTarget, TargetError, load_targets, normalize_target
+from .targets import (
+    AddressDenied,
+    AddressPolicy,
+    NormalizedTarget,
+    TargetError,
+    load_targets,
+    normalize_target,
+    resolve_allowed,
+)
 from .traffic import traffic_run
 from .visual import VisualOptions, merge_runs, scan_visual_all
 
@@ -207,6 +216,67 @@ def _push_to_secman(
         queue.close()
 
 
+def _targets_from_crtsh(
+    domain: str, max_targets: int, policy: AddressPolicy
+) -> tuple[NormalizedTarget, ...]:
+    """Discover, DNS-filter and policy-filter names; skipped names are reported, not fatal."""
+    denied: dict[str, str] = {}
+
+    def allowed(name: str) -> bool:
+        try:
+            resolve_allowed(normalize_target(f"https://{name}/"), policy)
+        except AddressDenied as error:
+            denied[name] = str(error)
+            return False
+        except (OSError, TargetError):
+            return False
+        return True
+
+    error_console.print(
+        f"[dim]Querying crt.sh for {escape(domain)} (domain disclosed to crt.sh)…[/dim]"
+    )
+    try:
+        found = crtsh.discover(domain, max_targets=max_targets, resolver=allowed)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    for skipped in found.skipped:
+        if skipped.name in denied:
+            error_console.print(f"[yellow]Skipped[/yellow] {escape(skipped.name)}: address policy")
+    policy_skipped = sum(1 for item in found.skipped if item.name in denied)
+    unresolvable = sum(
+        1 for item in found.skipped if item.reason == "unresolvable" and item.name not in denied
+    )
+    error_console.print(
+        f"crt.sh {found.domain}: {found.found} found, {len(found.targets)} kept, "
+        f"{unresolvable} unresolvable, {policy_skipped} blocked by address policy"
+        + (f", truncated to --crtsh-max-targets {max_targets}" if found.truncated else "")
+    )
+    return tuple(normalize_target(f"https://{name}/") for name in found.targets)
+
+
+def _push_direct_to_secman(
+    run: ScanRun, mode: str, *, allow_resolution: bool, deferred: bool = False
+) -> None:
+    from .delivery import destination, enqueue_direct, queue_path, synchronize
+    from .integration_outbox import Outbox
+    from .reports.json_report import run_document
+
+    destination()
+    keys = enqueue_direct(run_document(run), mode, allow_resolution=allow_resolution)
+    if deferred:
+        error_console.print("SecMan delivery queued; use delivery status/retry to synchronize.")
+        return
+    queue = Outbox(queue_path())
+    try:
+        rows = synchronize(queue, _integration_client)
+        if any(row["state"] != "delivered" for row in rows if row["id"] in keys):
+            raise SecmanIntegrationError(
+                "SecMan delivery pending or blocked; inspect delivery status"
+            )
+    finally:
+        queue.close()
+
+
 def _reviewed_snapshot(original: ScanRun, reviewed: ScanRun) -> ScanRun:
     by_url = {public_url(item.target.url): item for item in reviewed.targets}
     targets = []
@@ -260,7 +330,51 @@ def _scanner_id(mode: str, *, combined: bool) -> int:
     return scanner_id
 
 
-@app.command()
+_SCAN_EPILOG = """
+[bold]Saving results to SecMan[/bold] (off by default; HTTPS only, TLS always verified)
+
+Needs SECMAN_URL, the scanner ID(s) for the selected mode (SECMAN_SECURITY_SCANNER_ID,
+SECMAN_EXTENDED_SCANNER_ID, SECMAN_VISUAL_SCANNER_ID) and SECMAN_TOKEN or
+SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visible in `ps`.
+
+[bold]Examples[/bold]
+
+  Environment variables:
+    export SECMAN_URL=https://secman.example.org SECMAN_SECURITY_SCANNER_ID=41
+    export SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+    secman-web-check scan example.com --push-to-secman
+
+  Queue now, upload later (no credentials needed until retry):
+    secman-web-check scan example.com --push-to-secman --defer-secman
+    secman-web-check delivery retry
+
+  Command-line parameters via the wrapper scripts:
+    ./scripts/scan-list.sh --push-to-secman --secman-url URL targets.txt
+    (also --secman-*-scanner-id ID and --secman-token-file FILE; see --help)
+
+  Proton Pass CLI (file of pass:// references):
+    ./scripts/scan-list.sh --env-file .env targets.txt -- --scan-mode both
+
+  AWS Secrets Manager (one JSON secret with the SECMAN_* keys):
+    ./scripts/scan-list.sh --secret-id prod/secman/web-check targets.txt
+
+  Direct import, no scanner registration (ADMIN or VULN token; only ADMIN auto-creates assets):
+    export SECMAN_URL=https://secman.example.org SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+    secman-web-check scan example.com --push-to-secman --secman-direct
+    (POST /api/integrations/v1/direct-runs; env SECMAN_DIRECT=1 is equivalent)
+
+  Discover subdomains from Certificate Transparency (crt.sh) and probe post-quantum TLS readiness:
+    secman-web-check scan --targets-from-crtsh example.com --pqc-only \\
+      --push-to-secman --secman-direct
+    (sends only the domain to crt.sh; names must resolve and pass the network policy;
+     at most --crtsh-max-targets, default 100)
+
+  Upload an existing report:  secman-web-check delivery upload --help
+  Full guide: docs/SECMAN.md
+"""
+
+
+@app.command(epilog=_SCAN_EPILOG)
 def scan(
     target: Annotated[
         str | None,
@@ -284,6 +398,24 @@ def scan(
             help="Use the authorized subjects bound to this scan mode's SecMan scanner.",
         ),
     ] = False,
+    targets_from_crtsh: Annotated[
+        str | None,
+        typer.Option(
+            "--targets-from-crtsh",
+            metavar="DOMAIN",
+            help="Discover targets for DOMAIN and its subdomains from crt.sh "
+            "Certificate Transparency data. Only DOMAIN is sent to crt.sh (third party). "
+            "Names must resolve and pass the address policy. Exclusive with every other "
+            "target input.",
+        ),
+    ] = None,
+    crtsh_max_targets: Annotated[
+        int,
+        typer.Option(
+            "--crtsh-max-targets",
+            help="Keep at most this many discovered names (sorted alphabetically; 1-1000).",
+        ),
+    ] = crtsh.DEFAULT_MAX_TARGETS,
     strict: Annotated[
         bool,
         typer.Option(
@@ -503,7 +635,20 @@ def scan(
     push_to_secman: Annotated[
         bool,
         typer.Option(
-            "--push-to-secman", help="Submit atomic target snapshots through SecMan REST v1."
+            "--push-to-secman",
+            help="Submit atomic target snapshots through SecMan REST v1 "
+            "(credentials from SECMAN_* environment; see examples below).",
+        ),
+    ] = False,
+    secman_direct: Annotated[
+        bool,
+        typer.Option(
+            "--secman-direct",
+            envvar="SECMAN_DIRECT",
+            help="With --push-to-secman: upload each target via SecMan's direct-runs "
+            "endpoint; no scanner IDs or registration needed. "
+            "Roles ADMIN or VULN; only ADMIN auto-creates unknown assets. Allows --pqc-only. "
+            "Env: SECMAN_DIRECT=1|true.",
         ),
     ] = False,
     defer_secman: Annotated[
@@ -517,6 +662,16 @@ def scan(
     ] = "high",
 ) -> None:
     """Scan one target or a target file and produce normalized reports."""
+    if targets_from_crtsh is not None and (
+        target is not None
+        or targets_file is not None
+        or targets_csv is not None
+        or targets_from_secman
+    ):
+        raise typer.BadParameter(
+            "--targets-from-crtsh cannot be combined with a target, --targets-file, "
+            "--targets-csv or --targets-from-secman"
+        )
     if (
         sum(
             (
@@ -524,15 +679,24 @@ def scan(
                 targets_file is not None,
                 targets_csv is not None,
                 targets_from_secman,
+                targets_from_crtsh is not None,
             )
         )
         != 1
     ):
         raise typer.BadParameter(
-            "provide exactly one target, --targets-file, --targets-csv, or --targets-from-secman"
+            "provide exactly one target, --targets-file, --targets-csv, "
+            "--targets-from-secman, or --targets-from-crtsh"
         )
     if defer_secman and not push_to_secman:
         raise typer.BadParameter("--defer-secman requires --push-to-secman")
+    if secman_direct and not push_to_secman:
+        raise typer.BadParameter("--secman-direct requires --push-to-secman")
+    if secman_direct and targets_from_secman:
+        raise typer.BadParameter(
+            "--secman-direct cannot be combined with --targets-from-secman "
+            "(subject discovery needs a registered scanner)"
+        )
     scan_mode = scan_mode.lower()
     if scan_mode not in {"security", "visual", "both"}:
         raise typer.BadParameter("--scan-mode must be security, visual, or both")
@@ -581,11 +745,13 @@ def scan(
         or api_spec is not None
         or allowed_origins
         or llm_review
-        or push_to_secman
+        or (push_to_secman and not secman_direct)
     ):
-        # A PQC-only snapshot would let SecMan resolve every other finding by absence.
+        # A PQC-only snapshot sent to a scanner-bound upload would let SecMan resolve every
+        # other finding by absence; the direct "pqc" mode has its own isolated scanner.
         raise typer.BadParameter(
-            "--pqc-only cannot be combined with other scan opt-ins, visual mode or SecMan upload"
+            "--pqc-only cannot be combined with other scan opt-ins or visual mode, nor with "
+            "scanner-based SecMan upload; use --push-to-secman --secman-direct"
         )
     if browser_discovery and browser_redirects:
         raise typer.BadParameter("Use either --browser-discovery or --browser-redirects")
@@ -679,7 +845,7 @@ def scan(
             or llm_review
             or browser_options is not None
         )
-        if push_to_secman:
+        if push_to_secman and not secman_direct:
             if scan_mode in {"security", "both"}:
                 _scanner_id("extended" if extended else "security", combined=scan_mode == "both")
             if scan_mode in {"visual", "both"}:
@@ -700,12 +866,23 @@ def scan(
             )
             error_console.print("[dim]Fetching authorized subjects from SecMan…[/dim]")
             targets = _targets_from_secman(_scanner_id(source_mode, combined=scan_mode == "both"))
+        elif targets_from_crtsh is not None:
+            targets = _targets_from_crtsh(
+                targets_from_crtsh, crtsh_max_targets, AddressPolicy.from_config(scan_config)
+            )
         else:
             loaded_targets = load_targets(target, targets_file, targets_csv, strict=strict)
             targets = loaded_targets.targets
             for skipped in loaded_targets.skipped:
                 error_console.print(f"[yellow]Skipped invalid target[/yellow]: {skipped.reason}")
-    except (OSError, TypeError, ValueError, TargetError, SecmanIntegrationError) as error:
+    except (
+        OSError,
+        TypeError,
+        ValueError,
+        TargetError,
+        SecmanIntegrationError,
+        crtsh.CrtshError,
+    ) as error:
         raise typer.BadParameter(str(error)) from error
     if not targets:
         raise typer.BadParameter("no usable targets were supplied")
@@ -868,6 +1045,14 @@ def scan(
                     if scan_snapshot is None:
                         continue
                     try:
+                        if secman_direct:
+                            _push_direct_to_secman(
+                                scan_snapshot,
+                                "pqc" if pqc_only else mode,
+                                allow_resolution=pqc_only or mode == "security",
+                                deferred=defer_secman,
+                            )
+                            continue
                         _push_to_secman(
                             scan_snapshot,
                             active=scan_config.active if mode != "visual" else False,
@@ -1171,28 +1356,72 @@ def history_export(
 @app.command("delivery")
 def delivery_command(
     action: Annotated[str, typer.Argument(help="status, retry, upload, or quarantine")],
-    report: Annotated[Path | None, typer.Option("--report")] = None,
-    scanner_id: Annotated[int | None, typer.Option("--scanner-id")] = None,
-    mode: Annotated[str, typer.Option("--mode")] = "security",
-    defer: Annotated[bool, typer.Option("--defer")] = False,
+    report: Annotated[
+        Path | None, typer.Option("--report", help="upload: saved JSON report (<= 16 MiB).")
+    ] = None,
+    scanner_id: Annotated[
+        int | None,
+        typer.Option("--scanner-id", help="upload: SecMan scanner ID (not with --direct)."),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="Scanner-based upload: security, security-extended or visual. "
+            "With --direct additionally pqc.",
+        ),
+    ] = "security",
+    direct: Annotated[
+        bool,
+        typer.Option(
+            "--direct",
+            help="upload: send the report's targets via the direct-runs endpoint "
+            "(no --scanner-id). Saved reports never resolve findings (completeCoverage=false).",
+        ),
+    ] = False,
+    defer: Annotated[
+        bool, typer.Option("--defer", help="Queue only; do not contact SecMan.")
+    ] = False,
     resume_blocked: Annotated[bool, typer.Option("--resume-blocked")] = False,
     delivery_id: Annotated[str | None, typer.Option("--delivery-id")] = None,
 ) -> None:
-    """Upload a saved JSON report or recover durable deliveries without rescanning."""
-    from .delivery import enqueue, queue_path, synchronize
+    """Upload a saved JSON report or recover durable deliveries without rescanning.
+
+    status: list the queue. retry: send pending records (scanner-based and direct). upload
+    --report FILE (--scanner-id ID | --direct) [--mode ...]: enqueue and send a saved report.
+    quarantine --delivery-id ID: park a permanently blocked record.
+
+    Example: secman-web-check delivery upload --report scan-output/<run>.json --direct --mode pqc
+    """
+    from .delivery import enqueue, enqueue_direct, queue_path, synchronize
     from .integration_outbox import DeliveryError, Outbox
 
     if action not in {"status", "retry", "upload", "quarantine"} or mode not in {
         "security",
         "security-extended",
         "visual",
+        "pqc",
     }:
         raise typer.BadParameter("Choose status/retry/upload/quarantine and a supported mode")
     try:
         if action == "upload":
-            if report is None or scanner_id is None or report.stat().st_size > 16 * 1024 * 1024:
-                raise ValueError("A bounded JSON report and scanner ID are required")
-            enqueue(json.loads(report.read_text()), scanner_id, mode)
+            if direct:
+                if (
+                    report is None
+                    or scanner_id is not None
+                    or report.stat().st_size > 16 * 1024 * 1024
+                ):
+                    raise ValueError("A bounded JSON report and no scanner ID are required")
+                enqueue_direct(json.loads(report.read_text()), mode)
+            else:
+                if (
+                    report is None
+                    or scanner_id is None
+                    or mode == "pqc"
+                    or report.stat().st_size > 16 * 1024 * 1024
+                ):
+                    raise ValueError("A bounded JSON report and scanner ID are required")
+                enqueue(json.loads(report.read_text()), scanner_id, mode)
         queue = Outbox(queue_path())
         try:
             if action == "quarantine":

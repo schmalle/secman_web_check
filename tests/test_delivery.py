@@ -111,3 +111,93 @@ def test_imported_asset_id_cannot_override_target_identity():
     ]
     with pytest.raises(DeliveryError, match="bound_target_mismatch"):
         prepare(client, {"scannerId": 1, "assetId": 3, "url": "https://example.com/", "body": {}})
+
+
+def _pqc_run(profile: str = "pqc-only"):
+    from secman_web_check.models import Finding, PqcObservation, PqcStatus, Severity
+
+    now = datetime.now(UTC)
+    finding = Finding.create(
+        "WEB-TLS-PQC-KEX-MISSING", "https://example.com/", Severity.MEDIUM, "t"
+    )
+    other = Finding.create("WEB-HSTS-001", "https://example.com/", Severity.HIGH, "h")
+    target = TargetResult(
+        normalize_target("https://example.com/"),
+        TargetStatus.SUCCESS,
+        findings=(finding, other),
+        started_at=now,
+        completed_at=now,
+        pqc=PqcObservation(PqcStatus.CLASSICAL_ONLY, "93.184.216.34", tls13=True),
+    )
+    return ScanRun(run_id="r", targets=(target,), started_at=now, completed_at=now, profile=profile)
+
+
+def test_direct_templates_pqc_mode_keeps_only_pqc_findings_and_resolves_only_live():
+    from secman_web_check.delivery import direct_templates
+
+    document = run_document(_pqc_run())
+    live = direct_templates(document, "pqc", allow_resolution=True)[0]["body"]
+    saved = direct_templates(document, "pqc")[0]["body"]
+
+    assert [f["externalId"].split(":")[0] for f in live["findings"]] == ["WEB-TLS-PQC-KEX-MISSING"]
+    assert live["completeCoverage"] is True and saved["completeCoverage"] is False
+    assert live["pqc"]["endpoint"] == "https://example.com:443/"
+    assert live["inventory"] is None and live["mode"] == "pqc"
+    assert live["runKey"].startswith("secman-web-check-direct-v1:")
+
+
+def test_direct_templates_never_resolve_a_full_scan_as_pqc():
+    from secman_web_check.delivery import direct_templates
+
+    body = direct_templates(
+        run_document(_pqc_run("security:passive")), "pqc", allow_resolution=True
+    )[0]["body"]
+    assert body["completeCoverage"] is False
+
+
+def test_direct_templates_visual_has_no_pqc_or_inventory_and_rejects_unknown_mode():
+    import pytest
+
+    from secman_web_check.delivery import direct_templates
+
+    document = run_document(_pqc_run("security:passive"))
+    body = direct_templates(document, "visual")[0]["body"]
+    assert body["pqc"] is None and body["inventory"] is None
+    with pytest.raises(ValueError):
+        direct_templates(document, "active")
+    with pytest.raises(ValueError):
+        direct_templates({**document, "profile": "combined:x"}, "security")
+
+
+def test_scanner_bound_templates_carry_the_pqc_block_except_for_visual():
+    document = run_document(_pqc_run("security:passive"))
+    assert templates(document, 1, "security")[0]["body"]["pqc"]["status"] == "CLASSICAL_ONLY"
+    assert "pqc" not in templates(document, 1, "visual")[0]["body"]
+
+
+def test_direct_records_retry_with_isolated_blocking_and_ack_validation(tmp_path):
+    from secman_web_check.delivery import direct_templates
+    from secman_web_check.integration_outbox import DeliveryError, Outbox
+
+    queue = Outbox(tmp_path)
+    document = run_document(_pqc_run())
+    for mode in ("pqc", "security"):
+        for item in direct_templates(document, mode):
+            queue.enqueue("https://secman.example", item)
+    calls = []
+
+    def send(body):
+        calls.append(body["mode"])
+        if body["mode"] == "pqc":
+            raise DeliveryError("http_503", True)
+        return {"runId": 1}
+
+    rows = queue.retry("https://secman.example", lambda item: item["body"], send)
+
+    assert sorted(calls) == ["pqc", "security"]
+    assert sorted(row["state"] for row in rows) == ["delivered", "pending"]
+    bad = queue.retry(
+        "https://secman.example", lambda item: item["body"], lambda _b: {"x": 1}, resume=True
+    )
+    assert all(row["state"] != "delivered" or row["error"] is None for row in bad)
+    queue.close()

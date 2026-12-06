@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from .integration_outbox import DeliveryError, Outbox, canonical
-from .secman import IntegrationClient, IntegrationSubject, match_subject, validate_base_url
+from .secman import (
+    DIRECT_MODES,
+    IntegrationClient,
+    IntegrationSubject,
+    match_subject,
+    pqc_endpoint,
+    validate_base_url,
+)
 
 
 def queue_path() -> Path:
@@ -22,108 +29,139 @@ def destination() -> str:
     return validate_base_url(os.environ.get("SECMAN_URL", ""))
 
 
-def templates(
-    document: dict[str, Any], scanner: int, mode: str, *, allow_resolution: bool = False
-) -> list[dict[str, Any]]:
-    if document.get("schemaVersion") != "1.3" or scanner <= 0:
-        raise ValueError("Expected web report schema 1.3 and a positive scanner ID")
-    if str(document.get("profile", "")).startswith("combined:"):
-        raise ValueError(
-            "Upload each mode's report separately; combined reports are for local review"
-        )
+def _document_hashes(document: dict[str, Any]) -> tuple[str, str]:
     approved_hash = os.environ.get("SECMAN_BASELINE_PROFILE_SHA256", "")
     manifest_hash = hashlib.sha256(
         json.dumps(
             document.get("coverageManifest", {}), sort_keys=True, separators=(",", ":")
         ).encode()
     ).hexdigest()
+    return approved_hash, manifest_hash
+
+
+def _check_document(document: dict[str, Any]) -> None:
+    if document.get("schemaVersion") != "1.3":
+        raise ValueError("Expected web report schema 1.3")
+    if str(document.get("profile", "")).startswith("combined:"):
+        raise ValueError(
+            "Upload each mode's report separately; combined reports are for local review"
+        )
+
+
+def _target_body(
+    document: dict[str, Any], target: dict[str, Any], mode: str, *, allow_resolution: bool
+) -> dict[str, Any]:
+    """Common snapshot fields shared by scanner-bound and direct uploads."""
+    approved_hash, manifest_hash = _document_hashes(document)
+    exposure = target.get("exposure")
+    eligible = (
+        allow_resolution
+        and mode == "security"
+        and document["profile"] == "security:passive"
+        and document.get("coverageManifest", {}).get("version") == 1
+        and len(approved_hash) == 64
+        and document.get("profileHash") == approved_hash == manifest_hash
+        and not target.get("coverage", {}).get("queryInput")
+        and exposure is not None
+        and exposure.get("httpStatus") == 200
+        and exposure.get("redirectCount") == 0
+        and exposure.get("effectiveUrl") == exposure.get("configuredUrl")
+    )
+    metadata = {
+        "scannerVersion": "0.3.0",
+        "scanMode": mode,
+        "profile": document["profile"],
+        "profileHash": document.get("profileHash"),
+        "reportSchema": "1.3",
+        "coverageReason": "APPROVED_BASELINE" if eligible else "NON_RESOLVING_PROFILE",
+        "authenticationRequired": bool(
+            exposure and exposure.get("reachability") == "AUTHENTICATED"
+        ),
+        "discoveryCounts": {
+            key: len(target.get(key, []))
+            for key in (
+                "javascriptAssets",
+                "apiOperations",
+                "evidenceRecords",
+                "analysisStages",
+            )
+        },
+    }
+    fields = (
+        "externalId",
+        "severity",
+        "title",
+        "description",
+        "recommendation",
+        "evidence",
+        "url",
+        "confidence",
+        "engine",
+        "model",
+    )
+    findings = [{key: f.get(key) for key in fields} for f in target["findings"]]
+    if target["status"] == "FAILED":
+        findings = []
+    if len(findings) > 500 or len(target.get("components", [])) > 500:
+        raise ValueError("Snapshot exceeds the 500-record limit; retain the local report")
+    if len({f["externalId"] for f in findings}) != len(findings):
+        raise ValueError("Duplicate finding identities")
+    body: dict[str, Any] = {
+        "status": target["status"],
+        "completeCoverage": bool(eligible and target["complete"] is True),
+        "startedAt": target["startedAt"],
+        "completedAt": target["completedAt"],
+        "metadataJson": canonical(metadata),
+        "findings": sorted(findings, key=lambda f: f["externalId"]),
+    }
+    if exposure is not None or target.get("components"):
+        wire_exposure = (
+            None
+            if exposure is None
+            else {
+                key: exposure.get(key)
+                for key in (
+                    "configuredUrl",
+                    "effectiveUrl",
+                    "reachability",
+                    "httpStatus",
+                    "redirectCount",
+                    "vantagePoint",
+                )
+            }
+        )
+        if wire_exposure and wire_exposure["reachability"] == "AUTHENTICATED":
+            wire_exposure["reachability"] = "REACHABLE"
+        body["inventory"] = {
+            "completeCoverage": bool(eligible and target["inventoryComplete"] is True),
+            "exposure": wire_exposure,
+            "components": target.get("components", []),
+        }
+    return body
+
+
+def _pqc_wire(target: dict[str, Any]) -> dict[str, Any] | None:
+    pqc = target.get("postQuantumTls")
+    if not pqc:
+        return None
+    return {"endpoint": pqc_endpoint(target["url"]), **pqc}
+
+
+def templates(
+    document: dict[str, Any], scanner: int, mode: str, *, allow_resolution: bool = False
+) -> list[dict[str, Any]]:
+    if document.get("schemaVersion") != "1.3" or scanner <= 0:
+        raise ValueError("Expected web report schema 1.3 and a positive scanner ID")
+    _check_document(document)
     result = []
     for target in document["targets"]:
-        exposure = target.get("exposure")
-        eligible = (
-            allow_resolution
-            and mode == "security"
-            and document["profile"] == "security:passive"
-            and document.get("coverageManifest", {}).get("version") == 1
-            and len(approved_hash) == 64
-            and document.get("profileHash") == approved_hash == manifest_hash
-            and not target.get("coverage", {}).get("queryInput")
-            and exposure is not None
-            and exposure.get("httpStatus") == 200
-            and exposure.get("redirectCount") == 0
-            and exposure.get("effectiveUrl") == exposure.get("configuredUrl")
-        )
-        metadata = {
-            "scannerVersion": "0.3.0",
-            "scanMode": mode,
-            "profile": document["profile"],
-            "profileHash": document.get("profileHash"),
-            "reportSchema": "1.3",
-            "coverageReason": "APPROVED_BASELINE" if eligible else "NON_RESOLVING_PROFILE",
-            "authenticationRequired": bool(
-                exposure and exposure.get("reachability") == "AUTHENTICATED"
-            ),
-            "discoveryCounts": {
-                key: len(target.get(key, []))
-                for key in (
-                    "javascriptAssets",
-                    "apiOperations",
-                    "evidenceRecords",
-                    "analysisStages",
-                )
-            },
-        }
-        fields = (
-            "externalId",
-            "severity",
-            "title",
-            "description",
-            "recommendation",
-            "evidence",
-            "url",
-            "confidence",
-            "engine",
-            "model",
-        )
-        findings = [{key: f.get(key) for key in fields} for f in target["findings"]]
-        if target["status"] == "FAILED":
-            findings = []
-        if len(findings) > 500 or len(target.get("components", [])) > 500:
-            raise ValueError("Snapshot exceeds the 500-record limit; retain the local report")
-        if len({f["externalId"] for f in findings}) != len(findings):
-            raise ValueError("Duplicate finding identities")
         body = {
             "scannerId": scanner,
-            "status": target["status"],
-            "completeCoverage": bool(eligible and target["complete"] is True),
-            "startedAt": target["startedAt"],
-            "completedAt": target["completedAt"],
-            "metadataJson": canonical(metadata),
-            "findings": sorted(findings, key=lambda f: f["externalId"]),
+            **_target_body(document, target, mode, allow_resolution=allow_resolution),
         }
-        if exposure is not None or target.get("components"):
-            wire_exposure = (
-                None
-                if exposure is None
-                else {
-                    key: exposure.get(key)
-                    for key in (
-                        "configuredUrl",
-                        "effectiveUrl",
-                        "reachability",
-                        "httpStatus",
-                        "redirectCount",
-                        "vantagePoint",
-                    )
-                }
-            )
-            if wire_exposure and wire_exposure["reachability"] == "AUTHENTICATED":
-                wire_exposure["reachability"] = "REACHABLE"
-            body["inventory"] = {
-                "completeCoverage": bool(eligible and target["inventoryComplete"] is True),
-                "exposure": wire_exposure,
-                "components": target.get("components", []),
-            }
+        pqc = _pqc_wire(target)
+        if pqc is not None and mode != "visual":
+            body["pqc"] = pqc
         if len(canonical(body).encode()) > 5 * 1024 * 1024:
             raise ValueError("Snapshot exceeds evidence budget; retain the local report")
         result.append(
@@ -139,7 +177,52 @@ def templates(
     return result
 
 
+def direct_templates(
+    document: dict[str, Any], mode: str, *, allow_resolution: bool = False
+) -> list[dict[str, Any]]:
+    """Scanner-less records for ``POST /direct-runs``; the body is complete and immutable."""
+    if mode not in DIRECT_MODES:
+        raise ValueError(f"Unsupported direct mode: {mode}")
+    _check_document(document)
+    result = []
+    for target in document["targets"]:
+        common = _target_body(
+            document, target, mode, allow_resolution=allow_resolution and mode != "pqc"
+        )
+        if mode == "pqc":
+            # The pqc system scanner owns only the two PQC rules; never forward other findings.
+            common["findings"] = [
+                f for f in common["findings"] if str(f["externalId"]).startswith("WEB-TLS-PQC-")
+            ]
+            common["completeCoverage"] = bool(
+                allow_resolution
+                and document.get("profile") == "pqc-only"
+                and target["status"] == "SUCCESS"
+                and target["complete"] is True
+            )
+        pqc = _pqc_wire(target)
+        body: dict[str, Any] = {
+            "mode": mode,
+            "targetUrl": target["url"],
+            "awsAccountNumber": target.get("awsAccountNumber"),
+            **{k: v for k, v in common.items() if k != "inventory"},
+            "inventory": common.get("inventory")
+            if mode in {"security", "security-extended"}
+            else None,
+            "pqc": pqc if mode != "visual" else None,
+        }
+        body["runKey"] = (
+            "secman-web-check-direct-v1:" + hashlib.sha256(canonical(body).encode()).hexdigest()
+        )
+        if len(canonical(body).encode()) > 5 * 1024 * 1024:
+            raise ValueError("Snapshot exceeds evidence budget; retain the local report")
+        result.append({"kind": "direct", "mode": mode, "body": body, "url": target["url"]})
+    return result
+
+
 def prepare(client: IntegrationClient, item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("kind") == "direct":
+        return dict(item["body"])
     subjects = client.list_subjects(item["scannerId"])
     subject: IntegrationSubject | None
     if item.get("assetId") is not None:
@@ -184,6 +267,20 @@ def enqueue(
         queue.close()
 
 
+def enqueue_direct(
+    document: dict[str, Any], mode: str, *, allow_resolution: bool = False
+) -> list[str]:
+    url = destination()
+    queue = Outbox(queue_path())
+    try:
+        return [
+            queue.enqueue(url, item)
+            for item in direct_templates(document, mode, allow_resolution=allow_resolution)
+        ]
+    finally:
+        queue.close()
+
+
 def synchronize(queue: Outbox, factory: Any, *, resume: bool = False) -> list[dict[str, Any]]:
     from contextlib import ExitStack
 
@@ -199,6 +296,10 @@ def synchronize(queue: Outbox, factory: Any, *, resume: bool = False) -> list[di
         return queue.retry(
             destination(),
             lambda item: prepare(active(), item),
-            lambda body: active().submit_run(body),
+            lambda body: (
+                active().submit_direct_run(body)
+                if "targetUrl" in body
+                else active().submit_run(body)
+            ),
             resume=resume,
         )

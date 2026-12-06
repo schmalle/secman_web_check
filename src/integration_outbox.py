@@ -109,10 +109,15 @@ class Outbox:
                 "SELECT * FROM delivery WHERE destination=? AND state NOT IN ('delivered','quarantined') ORDER BY created LIMIT 1000",
                 (destination,),
             ).fetchall()
-            blocked_scanners: set[int] = set()
+            blocked_scanners: set[str] = set()
             for row in rows:
                 template = json.loads(row["template"])
-                scanner = int(template["scannerId"])
+                # Direct records have no scanner; their lifecycle is isolated per mode and target.
+                scanner = (
+                    f"direct:{template['mode']}:{template['url']}"
+                    if template.get("kind") == "direct"
+                    else str(int(template["scannerId"]))
+                )
                 if scanner in blocked_scanners:
                     continue
                 if not resume and (row["state"] == "blocked" or row["next_attempt"] > time.time()):
@@ -128,11 +133,15 @@ class Outbox:
                                 (canonical(payload), row["id"]),
                             )
                     acknowledgement = send(payload)
-                    if (
-                        not isinstance(acknowledgement, dict)
-                        or not isinstance(acknowledgement.get("id"), int)
-                        or acknowledgement.get("scannerId") != payload.get("scannerId")
-                        or acknowledgement.get("subjectId") != payload.get("subjectId")
+                    direct = "targetUrl" in payload
+                    if not isinstance(acknowledgement, dict) or (
+                        not isinstance(acknowledgement.get("runId"), int)
+                        if direct
+                        else (
+                            not isinstance(acknowledgement.get("id"), int)
+                            or acknowledgement.get("scannerId") != payload.get("scannerId")
+                            or acknowledgement.get("subjectId") != payload.get("subjectId")
+                        )
                     ):
                         raise DeliveryError("invalid_acknowledgement", True)
                     with self.db:

@@ -31,6 +31,24 @@ Exactly one target source is required:
 | `--targets-file PATH` | UTF-8, one target per line; comments/blanks ignored |
 | `--targets-csv PATH` | Exact `awsAccountNumber,target` header; 9–12 digit account number; whitespace-separated targets allowed in a cell |
 | `--targets-from-secman` | Authorized subjects bound to the selected scanner; requires SecMan configuration |
+| `--targets-from-crtsh DOMAIN` | Subdomains of `DOMAIN` from crt.sh Certificate Transparency data; see below |
+
+### Certificate Transparency discovery (`--targets-from-crtsh`)
+
+`--targets-from-crtsh example.com` queries `https://crt.sh/?q=%25.example.com&output=json&exclude=expired`
+(TLS verified, no redirects, 60 s timeout, 32 MiB response cap) and keeps the names in
+certificate `name_value` fields that are `example.com` or end in `.example.com`. Wildcard
+names, e-mail entries and anything that is not a valid hostname are dropped; the rest is
+de-duplicated, sorted and capped at `--crtsh-max-targets N` (default 100, 1-1000). Each
+name must then resolve in DNS and every answer must pass the normal address policy
+(private ranges still need `--allow-private-targets`); names that do not are skipped and
+listed on stderr, they are not fatal. Each kept name becomes `https://<name>/` and is
+scanned like any other target. A summary line reports found / kept / unresolvable /
+blocked and whether the cap truncated the list. Mutually exclusive with `TARGET`,
+`--targets-file`, `--targets-csv` and `--targets-from-secman`; works with `--pqc-only` and
+`--push-to-secman --secman-direct`. crt.sh learns the queried domain (and your IP); see
+[SAFETY.md](SAFETY.md#certificate-transparency-discovery). Failures (HTTP error, oversize,
+invalid JSON) abort with exit 2. The discovery counts are not stored in the JSON report.
 
 Duplicates are normalized. Conflicting CSV account bindings fail. Invalid list lines
 are skipped with stderr warnings; `--strict` aborts on the first invalid line. Invalid
@@ -88,7 +106,8 @@ target partial (exit 2). Redirect destinations are not followed.
 
 Every target in a PQC-only run is marked incomplete, so it can never resolve other
 findings by absence. For the same reason `--pqc-only` cannot be combined with
-`--push-to-secman`, `--scan-mode visual|both`, or any other scan opt-in (`--active`,
+scanner-based `--push-to-secman` (use `--push-to-secman --secman-direct`, which sends it to
+its own `pqc` system scanner), `--scan-mode visual|both`, or any other scan opt-in (`--active`,
 `--tls-vulnerabilities`, `--crawl`, `--dirbuster`, `--external-scanner`,
 `--javascript-inventory`, browser checks, `--ai-agent`, `--llm-review`, `--advisory-db`,
 `--api-spec`, `--allowed-origin`). Local reports and `--store-db` work as usual.
@@ -305,7 +324,15 @@ Exactly one target source is required. Security extensions require `security` or
 or visual mode. `--ai-agent` requires effective active configuration. A prompt path alone
 does not enable review, and visual options alone do not select visual mode.
 
-SecMan requires HTTPS `SECMAN_URL`, a token or username/password, and applicable IDs:
+Direct import: `--secman-direct` (env `SECMAN_DIRECT=1|true`, needs `--push-to-secman`)
+posts each target to `POST /api/integrations/v1/direct-runs` with no scanner IDs; it
+conflicts with `--targets-from-secman`. Runs are sent per mode (`security`,
+`security-extended`, `visual`, or `pqc` with `--pqc-only`), never merged. Caller needs
+`ADMIN` or `VULN`; only `ADMIN` auto-creates unknown assets. `delivery upload --report FILE
+--direct --mode security|security-extended|visual|pqc [--defer]` uploads a saved report
+(never resolving). Details: [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
+
+Scanner-based SecMan upload requires HTTPS `SECMAN_URL`, a token or username/password, and applicable IDs:
 `SECMAN_SECURITY_SCANNER_ID` for baseline, `SECMAN_EXTENDED_SCANNER_ID` for any selected
 extended security/JS/review/browser/TLS-vulnerability capability, and
 `SECMAN_VISUAL_SCANNER_ID` for visual mode. Single baseline or visual runs can fall back
@@ -345,11 +372,18 @@ output records corpus/evaluator revisions, TP/FP/FN/TN and class precision/recal
 false positive or missed fixture exits 1. Results characterize this synthetic corpus,
 not real-world coverage. See [EVALUATION.md](EVALUATION.md).
 
-`scan-single.sh TARGET [-- OPTIONS...]` and
-`scan-list.sh [--pqc-only] [--summary] FILE [-- OPTIONS...]` invoke scans from the
+`scan-single.sh [SECMAN_OPTIONS...] TARGET [-- OPTIONS...]` and
+`scan-list.sh [--pqc-only] [--summary] [SECMAN_OPTIONS...] FILE [-- OPTIONS...]` invoke scans from the
 repository directory. `scan-list.sh` forwards `--pqc-only` and `--summary` (also
 accepted as `-pqc-only` and `-summary`) to `scan`; place them before `--`. Use absolute paths for outside files. The Proton
 wrapper accepts `--env-file`, resolves `pass://` references, and always adds upload.
+Both scripts can save results to SecMan: `--push-to-secman`, `--defer-secman`,
+`--secman-url`, `--secman-*-scanner-id`, `--secman-username`, `--secman-token-file`,
+`--secman-password-file`, `--env-file FILE` (Proton Pass) or `--secret-id ID [--region R]`
+(AWS Secrets Manager). `--help` on either script and `scan --help` show examples; see
+[SECMAN.md](SECMAN.md#saving-results-to-secman-from-the-wrapper-scripts).
+`scan-list-proton-pass.sh` and `scan-list-aws-secrets.sh` are start scripts for `scan-list.sh` with
+the credential source preselected (see the same section).
 The AWS wrapper accepts `--secret-id`, optional `--region`, and scan arguments after `--`;
 its allowlist includes all three AI credential families. Secret values are environment-only.
 Use the direct CLI for local-only work. `install-db.sh` mutates schema; `verify.sh` runs
