@@ -23,6 +23,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from . import crtsh
 from .agent import AgentOptions
 from .api_inventory import openapi_inventory
 from .browser_discovery import BrowserDiscoveryOptions
@@ -34,7 +35,7 @@ from .external_scanners import SUPPORTED_SCANNERS
 from .intelligence import load_snapshot, update_snapshot
 from .models import ScanRun, Severity, TargetResult, TargetStatus, public_url
 from .orchestrator import scan_all
-from .reports import render_terminal, write_html, write_json, write_sarif
+from .reports import render_summary, render_terminal, write_csv, write_html, write_json, write_sarif
 from .reports.common import atomic_write
 from .reports.compare import compare_reports
 from .secman import (
@@ -45,7 +46,15 @@ from .secman import (
 )
 from .storage import DatabaseSettings, MariaDbStore, StorageError, connect_database
 from .system_review import ReviewOptions, default_prompt_path, load_prompt, review_run
-from .targets import NormalizedTarget, TargetError, load_targets, normalize_target
+from .targets import (
+    AddressDenied,
+    AddressPolicy,
+    NormalizedTarget,
+    TargetError,
+    load_targets,
+    normalize_target,
+    resolve_allowed,
+)
 from .traffic import traffic_run
 from .visual import VisualOptions, merge_runs, scan_visual_all
 
@@ -64,8 +73,9 @@ app.add_typer(intel_app, name="intel")
 app.add_typer(audit_app, name="audit")
 app.add_typer(db_app, name="db")
 app.add_typer(history_app, name="history")
-console = Console()
-error_console = Console(stderr=True)
+# soft_wrap keeps every progress/report line on one physical line in redirected logs.
+console = Console(soft_wrap=True)
+error_console = Console(stderr=True, soft_wrap=True)
 
 _FORMATS = {"terminal", "json", "sarif", "html"}
 _DEFAULT_REVIEW_PROMPT = default_prompt_path()
@@ -86,7 +96,8 @@ _STATUS_STYLES = {
 class _ScanProgress:
     """One scan phase on stderr: start line, live bar, and a line per finished target."""
 
-    def __init__(self, label: str, total: int, details: str) -> None:
+    def __init__(self, label: str, total: int, details: str, *, quiet: bool = False) -> None:
+        self._quiet = quiet
         noun = "target" if total == 1 else "targets"
         error_console.print(f"[bold]{label}:[/bold] {total} {noun} ({details})")
         self._progress = Progress(
@@ -103,6 +114,9 @@ class _ScanProgress:
         self._progress.start()
 
     def __call__(self, completed: int, total: int, result: TargetResult) -> None:
+        if self._quiet:
+            self._progress.update(self._task, completed=completed, total=total)
+            return
         duration = (result.completed_at - result.started_at).total_seconds()
         style = _STATUS_STYLES.get(result.status, "white")
         self._progress.console.print(
@@ -110,7 +124,7 @@ class _ScanProgress:
             f"[{style}]{result.status.value}[/{style}] · "
             f"{len(result.findings)} findings · {len(result.errors)} errors · {duration:.1f}s"
         )
-        self._progress.update(self._task, completed=completed)
+        self._progress.update(self._task, completed=completed, total=total)
 
     def close(self) -> None:
         self._progress.stop()
@@ -122,12 +136,19 @@ def _database() -> tuple[MariaDbStore, Any]:
     return MariaDbStore(connection), connection
 
 
-def _write_reports(run: ScanRun, formats: tuple[str, ...], output_dir: Path) -> None:
+def _write_reports(
+    run: ScanRun, formats: tuple[str, ...], output_dir: Path, *, summary: bool = False
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     if not output_dir.is_dir():
         raise ValueError("output directory is not a directory")
-    if "terminal" in formats:
+    if summary:
+        render_summary(run, console)
+    elif "terminal" in formats:
         render_terminal(run, console)
+    # Every run gets a CSV export with one line per finding, whatever --format says.
+    path = write_csv(run, output_dir / f"{run.run_id}.csv")
+    console.print(f"CSV report: {path}")
     if "json" in formats:
         path = write_json(run, output_dir / f"{run.run_id}.json")
         console.print(f"JSON report: {path}")
@@ -163,23 +184,95 @@ def _targets_from_secman(scanner_id: int) -> tuple[NormalizedTarget, ...]:
 
 
 def _push_to_secman(
-    run: ScanRun, *, active: bool, scanner_id: int, mode: str, terminal_coverage: bool = True,
+    run: ScanRun,
+    *,
+    active: bool,
+    scanner_id: int,
+    mode: str,
+    terminal_coverage: bool = True,
     deferred: bool = False,
 ) -> None:
     from .delivery import enqueue, queue_path, synchronize
     from .integration_outbox import Outbox
     from .reports.json_report import run_document
 
-    keys = enqueue(run_document(run), scanner_id, mode if not active else "security-extended",
-                   allow_resolution=terminal_coverage and not active)
+    keys = enqueue(
+        run_document(run),
+        scanner_id,
+        mode if not active else "security-extended",
+        allow_resolution=terminal_coverage and not active,
+    )
     if deferred:
         error_console.print("SecMan delivery queued; use delivery status/retry to synchronize.")
         return
     queue = Outbox(queue_path())
     try:
         rows = synchronize(queue, _integration_client)
-        if any(row['state'] != 'delivered' for row in rows if row['id'] in keys):
-            raise SecmanIntegrationError("SecMan delivery pending or blocked; inspect delivery status")
+        if any(row["state"] != "delivered" for row in rows if row["id"] in keys):
+            raise SecmanIntegrationError(
+                "SecMan delivery pending or blocked; inspect delivery status"
+            )
+    finally:
+        queue.close()
+
+
+def _targets_from_crtsh(
+    domain: str, max_targets: int, policy: AddressPolicy
+) -> tuple[NormalizedTarget, ...]:
+    """Discover, DNS-filter and policy-filter names; skipped names are reported, not fatal."""
+    denied: dict[str, str] = {}
+
+    def allowed(name: str) -> bool:
+        try:
+            resolve_allowed(normalize_target(f"https://{name}/"), policy)
+        except AddressDenied as error:
+            denied[name] = str(error)
+            return False
+        except (OSError, TargetError):
+            return False
+        return True
+
+    error_console.print(
+        f"[dim]Querying crt.sh for {escape(domain)} (domain disclosed to crt.sh)…[/dim]"
+    )
+    try:
+        found = crtsh.discover(domain, max_targets=max_targets, resolver=allowed)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    for skipped in found.skipped:
+        if skipped.name in denied:
+            error_console.print(f"[yellow]Skipped[/yellow] {escape(skipped.name)}: address policy")
+    policy_skipped = sum(1 for item in found.skipped if item.name in denied)
+    unresolvable = sum(
+        1 for item in found.skipped if item.reason == "unresolvable" and item.name not in denied
+    )
+    error_console.print(
+        f"crt.sh {found.domain}: {found.found} found, {len(found.targets)} kept, "
+        f"{unresolvable} unresolvable, {policy_skipped} blocked by address policy"
+        + (f", truncated to --crtsh-max-targets {max_targets}" if found.truncated else "")
+    )
+    return tuple(normalize_target(f"https://{name}/") for name in found.targets)
+
+
+def _push_direct_to_secman(
+    run: ScanRun, mode: str, *, allow_resolution: bool, deferred: bool = False
+) -> None:
+    from .delivery import destination, enqueue_direct, queue_path, synchronize
+    from .integration_outbox import Outbox
+    from .reports.json_report import run_document
+
+    destination()
+    keys = enqueue_direct(run_document(run), mode, allow_resolution=allow_resolution)
+    if deferred:
+        error_console.print("SecMan delivery queued; use delivery status/retry to synchronize.")
+        return
+    queue = Outbox(queue_path())
+    try:
+        rows = synchronize(queue, _integration_client)
+        if any(row["state"] != "delivered" for row in rows if row["id"] in keys):
+            raise SecmanIntegrationError(
+                "SecMan delivery pending or blocked; inspect delivery status"
+            )
     finally:
         queue.close()
 
@@ -237,7 +330,51 @@ def _scanner_id(mode: str, *, combined: bool) -> int:
     return scanner_id
 
 
-@app.command()
+_SCAN_EPILOG = """
+[bold]Saving results to SecMan[/bold] (off by default; HTTPS only, TLS always verified)
+
+Needs SECMAN_URL, the scanner ID(s) for the selected mode (SECMAN_SECURITY_SCANNER_ID,
+SECMAN_EXTENDED_SCANNER_ID, SECMAN_VISUAL_SCANNER_ID) and SECMAN_TOKEN or
+SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visible in `ps`.
+
+[bold]Examples[/bold]
+
+  Environment variables:
+    export SECMAN_URL=https://secman.example.org SECMAN_SECURITY_SCANNER_ID=41
+    export SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+    secman-web-check scan example.com --push-to-secman
+
+  Queue now, upload later (no credentials needed until retry):
+    secman-web-check scan example.com --push-to-secman --defer-secman
+    secman-web-check delivery retry
+
+  Command-line parameters via the wrapper scripts:
+    ./scripts/scan-list.sh --push-to-secman --secman-url URL targets.txt
+    (also --secman-*-scanner-id ID and --secman-token-file FILE; see --help)
+
+  Proton Pass CLI (file of pass:// references):
+    ./scripts/scan-list.sh --env-file .env targets.txt -- --scan-mode both
+
+  AWS Secrets Manager (one JSON secret with the SECMAN_* keys):
+    ./scripts/scan-list.sh --secret-id prod/secman/web-check targets.txt
+
+  Direct import, no scanner registration (ADMIN or VULN token; only ADMIN auto-creates assets):
+    export SECMAN_URL=https://secman.example.org SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+    secman-web-check scan example.com --push-to-secman --secman-direct
+    (POST /api/integrations/v1/direct-runs; env SECMAN_DIRECT=1 is equivalent)
+
+  Discover subdomains from Certificate Transparency (crt.sh) and probe post-quantum TLS readiness:
+    secman-web-check scan --targets-from-crtsh example.com --pqc-only \\
+      --push-to-secman --secman-direct
+    (sends only the domain to crt.sh; names must resolve and pass the network policy;
+     at most --crtsh-max-targets, default 100)
+
+  Upload an existing report:  secman-web-check delivery upload --help
+  Full guide: docs/SECMAN.md
+"""
+
+
+@app.command(epilog=_SCAN_EPILOG)
 def scan(
     target: Annotated[
         str | None,
@@ -261,6 +398,24 @@ def scan(
             help="Use the authorized subjects bound to this scan mode's SecMan scanner.",
         ),
     ] = False,
+    targets_from_crtsh: Annotated[
+        str | None,
+        typer.Option(
+            "--targets-from-crtsh",
+            metavar="DOMAIN",
+            help="Discover targets for DOMAIN and its subdomains from crt.sh "
+            "Certificate Transparency data. Only DOMAIN is sent to crt.sh (third party). "
+            "Names must resolve and pass the address policy. Exclusive with every other "
+            "target input.",
+        ),
+    ] = None,
+    crtsh_max_targets: Annotated[
+        int,
+        typer.Option(
+            "--crtsh-max-targets",
+            help="Keep at most this many discovered names (sorted alphabetically; 1-1000).",
+        ),
+    ] = crtsh.DEFAULT_MAX_TARGETS,
     strict: Annotated[
         bool,
         typer.Option(
@@ -277,9 +432,13 @@ def scan(
         typer.Option("--format", "-f", help="Repeat: terminal, json, sarif, html, or all."),
     ] = None,
     output_dir: Annotated[
-        Path,
-        typer.Option("--output-dir", help="Directory for machine-readable reports."),
-    ] = Path("scan-output"),
+        Path | None,
+        typer.Option(
+            "--output-dir",
+            help="Directory for machine-readable reports (default scan-output). "
+            "Given without --format, it writes every report format.",
+        ),
+    ] = None,
     concurrency: Annotated[
         int | None,
         typer.Option("--concurrency", min=1, help="Maximum number of targets scanned at once."),
@@ -414,10 +573,30 @@ def scan(
             help="Opt in to TLS vulnerability probes beyond certificate/protocol inventory.",
         ),
     ] = False,
+    pqc_only: Annotated[
+        bool,
+        typer.Option(
+            "--pqc-only",
+            help="Only probe post-quantum TLS key-exchange readiness; no HTTP checks.",
+        ),
+    ] = False,
+    summary: Annotated[
+        bool,
+        typer.Option(
+            "--summary",
+            help="Print aggregate counts instead of per-target results and progress lines.",
+        ),
+    ] = False,
     browser_discovery: Annotated[
         bool,
         typer.Option(
             "--browser-discovery", help="Discover rendered links and read-only browser API traffic."
+        ),
+    ] = False,
+    browser_redirects: Annotated[
+        bool,
+        typer.Option(
+            "--browser-redirects", help="Observe redirects from the target page in Chromium."
         ),
     ] = False,
     advisory_db: Annotated[
@@ -430,6 +609,10 @@ def scan(
     requests_per_second: Annotated[
         float | None,
         typer.Option("--requests-per-second", rich_help_panel="Traffic limits", min=0.01),
+    ] = None,
+    tls_connections_per_second: Annotated[
+        float | None,
+        typer.Option("--tls-connections-per-second", rich_help_panel="Traffic limits", min=0.01),
     ] = None,
     global_requests_per_second: Annotated[
         float | None,
@@ -452,10 +635,25 @@ def scan(
     push_to_secman: Annotated[
         bool,
         typer.Option(
-            "--push-to-secman", help="Submit atomic target snapshots through SecMan REST v1."
+            "--push-to-secman",
+            help="Submit atomic target snapshots through SecMan REST v1 "
+            "(credentials from SECMAN_* environment; see examples below).",
         ),
     ] = False,
-    defer_secman: Annotated[bool, typer.Option("--defer-secman", help="Queue upload without contacting SecMan.")] = False,
+    secman_direct: Annotated[
+        bool,
+        typer.Option(
+            "--secman-direct",
+            envvar="SECMAN_DIRECT",
+            help="With --push-to-secman: upload each target via SecMan's direct-runs "
+            "endpoint; no scanner IDs or registration needed. "
+            "Roles ADMIN or VULN; only ADMIN auto-creates unknown assets. Allows --pqc-only. "
+            "Env: SECMAN_DIRECT=1|true.",
+        ),
+    ] = False,
+    defer_secman: Annotated[
+        bool, typer.Option("--defer-secman", help="Queue upload without contacting SecMan.")
+    ] = False,
     fail_on: Annotated[
         str,
         typer.Option(
@@ -464,6 +662,16 @@ def scan(
     ] = "high",
 ) -> None:
     """Scan one target or a target file and produce normalized reports."""
+    if targets_from_crtsh is not None and (
+        target is not None
+        or targets_file is not None
+        or targets_csv is not None
+        or targets_from_secman
+    ):
+        raise typer.BadParameter(
+            "--targets-from-crtsh cannot be combined with a target, --targets-file, "
+            "--targets-csv or --targets-from-secman"
+        )
     if (
         sum(
             (
@@ -471,15 +679,24 @@ def scan(
                 targets_file is not None,
                 targets_csv is not None,
                 targets_from_secman,
+                targets_from_crtsh is not None,
             )
         )
         != 1
     ):
         raise typer.BadParameter(
-            "provide exactly one target, --targets-file, --targets-csv, or --targets-from-secman"
+            "provide exactly one target, --targets-file, --targets-csv, "
+            "--targets-from-secman, or --targets-from-crtsh"
         )
     if defer_secman and not push_to_secman:
         raise typer.BadParameter("--defer-secman requires --push-to-secman")
+    if secman_direct and not push_to_secman:
+        raise typer.BadParameter("--secman-direct requires --push-to-secman")
+    if secman_direct and targets_from_secman:
+        raise typer.BadParameter(
+            "--secman-direct cannot be combined with --targets-from-secman "
+            "(subject discovery needs a registered scanner)"
+        )
     scan_mode = scan_mode.lower()
     if scan_mode not in {"security", "visual", "both"}:
         raise typer.BadParameter("--scan-mode must be security, visual, or both")
@@ -496,6 +713,7 @@ def scan(
         or ai_agent
         or javascript_inventory
         or browser_discovery
+        or browser_redirects
         or tls_vulnerabilities
         or advisory_db
     ) and scan_mode == "visual":
@@ -505,13 +723,38 @@ def scan(
     if (
         allowed_origins
         and not crawl
-        and not browser_discovery
+        and not (browser_discovery or browser_redirects)
         and not javascript_inventory
         and scan_mode == "security"
     ):
         raise typer.BadParameter(
-            "--allowed-origin requires crawl, script inventory, browser discovery or visual mode"
+            "--allowed-origin requires crawl, script inventory, browser checks or visual mode"
         )
+    if pqc_only and (
+        scan_mode != "security"
+        or active
+        or dirbuster
+        or selected_scanners
+        or crawl
+        or ai_agent
+        or javascript_inventory
+        or browser_discovery
+        or browser_redirects
+        or tls_vulnerabilities
+        or advisory_db
+        or api_spec is not None
+        or allowed_origins
+        or llm_review
+        or (push_to_secman and not secman_direct)
+    ):
+        # A PQC-only snapshot sent to a scanner-bound upload would let SecMan resolve every
+        # other finding by absence; the direct "pqc" mode has its own isolated scanner.
+        raise typer.BadParameter(
+            "--pqc-only cannot be combined with other scan opt-ins or visual mode, nor with "
+            "scanner-based SecMan upload; use --push-to-secman --secman-direct"
+        )
+    if browser_discovery and browser_redirects:
+        raise typer.BadParameter("Use either --browser-discovery or --browser-redirects")
     if api_spec is not None and not crawl:
         raise typer.BadParameter("--api-spec requires --crawl")
     try:
@@ -528,7 +771,9 @@ def scan(
         )
     except (OSError, TargetError, TypeError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
-    requested = tuple(formats or ("terminal",))
+    # An explicit report directory without --format means the caller wants report files.
+    requested = tuple(formats or (("all",) if output_dir is not None else ("terminal",)))
+    output_dir = output_dir if output_dir is not None else Path("scan-output")
     if "all" in requested:
         requested = ("terminal", "json", "sarif", "html")
     unknown = set(requested) - _FORMATS
@@ -545,6 +790,7 @@ def scan(
             concurrency=concurrency,
             tls_vulnerabilities=True if tls_vulnerabilities else None,
             requests_per_second=requests_per_second,
+            tls_connections_per_second=tls_connections_per_second,
             global_requests_per_second=global_requests_per_second,
             per_origin_concurrency=per_origin_concurrency,
             max_operations=max_operations,
@@ -583,8 +829,9 @@ def scan(
                 frozenset(allowed_origin(value) for value in allowed_origins or ()),
                 max_pages,
                 max_depth,
+                redirect_only=browser_redirects,
             )
-            if browser_discovery
+            if browser_discovery or browser_redirects
             else None
         )
         extended = bool(
@@ -596,9 +843,9 @@ def scan(
             or ai_agent
             or javascript_inventory
             or llm_review
-            or browser_discovery
+            or browser_options is not None
         )
-        if push_to_secman:
+        if push_to_secman and not secman_direct:
             if scan_mode in {"security", "both"}:
                 _scanner_id("extended" if extended else "security", combined=scan_mode == "both")
             if scan_mode in {"visual", "both"}:
@@ -619,12 +866,23 @@ def scan(
             )
             error_console.print("[dim]Fetching authorized subjects from SecMan…[/dim]")
             targets = _targets_from_secman(_scanner_id(source_mode, combined=scan_mode == "both"))
+        elif targets_from_crtsh is not None:
+            targets = _targets_from_crtsh(
+                targets_from_crtsh, crtsh_max_targets, AddressPolicy.from_config(scan_config)
+            )
         else:
             loaded_targets = load_targets(target, targets_file, targets_csv, strict=strict)
             targets = loaded_targets.targets
             for skipped in loaded_targets.skipped:
                 error_console.print(f"[yellow]Skipped invalid target[/yellow]: {skipped.reason}")
-    except (OSError, TypeError, ValueError, TargetError, SecmanIntegrationError) as error:
+    except (
+        OSError,
+        TypeError,
+        ValueError,
+        TargetError,
+        SecmanIntegrationError,
+        crtsh.CrtshError,
+    ) as error:
         raise typer.BadParameter(str(error)) from error
     if not targets:
         raise typer.BadParameter("no usable targets were supplied")
@@ -653,14 +911,29 @@ def scan(
     with traffic_run(scan_config) as traffic:
         security_run: ScanRun | None = None
         if scan_mode in {"security", "both"}:
+            # Redirect destinations have no SecMan subject, so subject-bound runs skip them.
+            follow_redirects = not (push_to_secman or targets_from_secman)
             security_progress = _ScanProgress(
-                "Security scan",
+                "Post-quantum TLS scan" if pqc_only else "Security scan",
                 len(targets),
                 f"concurrency {scan_config.concurrency}, "
-                f"{'active' if scan_config.active else 'passive'} mode",
+                + (
+                    "readiness probe only"
+                    if pqc_only
+                    else f"{'active' if scan_config.active else 'passive'} mode"
+                ),
+                quiet=summary,
             )
             try:
-                if (
+                if pqc_only:
+                    security_run = scan_all(
+                        targets,
+                        scan_config,
+                        progress=security_progress,
+                        traffic=traffic,
+                        pqc_only=True,
+                    )
+                elif (
                     browser_options is not None
                     or snapshot is not None
                     or dirbuster
@@ -686,10 +959,15 @@ def scan(
                         browser_options=browser_options,
                         api_operations=declared_operations,
                         advisory_snapshot=snapshot,
+                        follow_external_redirects=follow_redirects,
                     )
                 else:
                     security_run = scan_all(
-                        targets, scan_config, progress=security_progress, traffic=traffic
+                        targets,
+                        scan_config,
+                        progress=security_progress,
+                        traffic=traffic,
+                        follow_external_redirects=follow_redirects,
                     )
             finally:
                 security_progress.close()
@@ -700,6 +978,7 @@ def scan(
                 len(targets),
                 f"concurrency {scan_config.concurrency}, "
                 f"vision analysis {'on' if visual_options.analyze else 'off'}",
+                quiet=summary,
             )
             try:
                 visual_run = scan_visual_all(
@@ -718,7 +997,7 @@ def scan(
         if run is None:  # pragma: no cover - guarded by scan_mode validation
             raise typer.Exit(2)
         if llm_review:
-            _write_reports(run, requested, output_dir)
+            _write_reports(run, requested, output_dir, summary=summary)
             try:
                 if review_options is None:  # pragma: no cover - initialized with llm_review
                     raise RuntimeError("system review configuration is unavailable")
@@ -736,10 +1015,14 @@ def scan(
             result.status in {TargetStatus.PARTIAL, TargetStatus.FAILED} for result in run.targets
         )
         try:
-            _write_reports(run, requested, output_dir)
+            _write_reports(run, requested, output_dir, summary=summary)
             if push_to_secman:
                 _write_reports(run, ("json",), output_dir)
-            if security_run is not None and visual_run is not None and (push_to_secman or "json" in requested):
+            if (
+                security_run is not None
+                and visual_run is not None
+                and (push_to_secman or "json" in requested)
+            ):
                 write_json(security_run, output_dir / f"{run.run_id}-security.json")
                 write_json(visual_run, output_dir / f"{run.run_id}-visual.json")
             if store_db and not traffic.cancelled:
@@ -755,18 +1038,37 @@ def scan(
                     error_console.print("MariaDB persistence failed; local report retained.")
             if push_to_secman and not traffic.cancelled:
                 combined = scan_mode == "both"
-                for scan_snapshot, mode in ((security_run, "security-extended" if extended else "security"), (visual_run, "visual")):
+                for scan_snapshot, mode in (
+                    (security_run, "security-extended" if extended else "security"),
+                    (visual_run, "visual"),
+                ):
                     if scan_snapshot is None:
                         continue
                     try:
+                        if secman_direct:
+                            _push_direct_to_secman(
+                                scan_snapshot,
+                                "pqc" if pqc_only else mode,
+                                allow_resolution=pqc_only or mode == "security",
+                                deferred=defer_secman,
+                            )
+                            continue
                         _push_to_secman(
-                            scan_snapshot, active=scan_config.active if mode != "visual" else False,
-                            scanner_id=_scanner_id("extended" if mode == "security-extended" else mode, combined=combined),
-                            mode=mode, terminal_coverage=mode == "security", deferred=defer_secman,
+                            scan_snapshot,
+                            active=scan_config.active if mode != "visual" else False,
+                            scanner_id=_scanner_id(
+                                "extended" if mode == "security-extended" else mode,
+                                combined=combined,
+                            ),
+                            mode=mode,
+                            terminal_coverage=mode == "security",
+                            deferred=defer_secman,
                         )
                     except (SecmanIntegrationError, OSError, ValueError):
                         operational_failure = True
-                        error_console.print(f"{mode} synchronization failed; report/queue retained. Use delivery status.")
+                        error_console.print(
+                            f"{mode} synchronization failed; report/queue retained. Use delivery status."
+                        )
         except (
             AmbiguousSubject,
             OSError,
@@ -820,10 +1122,13 @@ def audit_import(
         str | None, typer.Option("--target", help="Deployed URL the audited code belongs to.")
     ] = None,
     commit_sha: Annotated[str | None, typer.Option("--commit-sha")] = None,
-    min_severity: Annotated[Severity, typer.Option("--min-severity", case_sensitive=False)] = Severity.INFO,
+    min_severity: Annotated[
+        Severity, typer.Option("--min-severity", case_sensitive=False)
+    ] = Severity.INFO,
     include_needs_validation: Annotated[bool, typer.Option("--include-needs-validation")] = False,
     include_exploit_detail: Annotated[
-        bool, typer.Option("--include-exploit-detail", help="Include payloads and reproduction steps.")
+        bool,
+        typer.Option("--include-exploit-detail", help="Include payloads and reproduction steps."),
     ] = False,
     output: Annotated[Path | None, typer.Option("--output", help="Write normalized JSON.")] = None,
     push_to_github: Annotated[bool, typer.Option("--push-to-github")] = False,
@@ -862,14 +1167,21 @@ def audit_import(
             token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
             with GithubIssueClient(github_repo, token) as github:
                 issue_urls = publish_github_issues(
-                    github, findings, commit_sha=commit_sha,
-                    allow_public=allow_public_repo, max_issues=max_issues,
+                    github,
+                    findings,
+                    commit_sha=commit_sha,
+                    allow_public=allow_public_repo,
+                    max_issues=max_issues,
                 )
         if push_to_secman:
             if not target:
                 raise AuditError("--target is required with --push-to-secman")
             normalized = normalize_target(target)
-            sid = scanner_id if scanner_id is not None else _scanner_id_from_env("SECMAN_AUDIT_SCANNER_ID")
+            sid = (
+                scanner_id
+                if scanner_id is not None
+                else _scanner_id_from_env("SECMAN_AUDIT_SCANNER_ID")
+            )
             with _integration_client() as client:
                 from .secman import match_subject
 
@@ -878,26 +1190,41 @@ def audit_import(
                     raise SecmanIntegrationError("no authorized SecMan subject matches --target")
                 client.submit_run(
                     build_audit_run_body(
-                        sid, subject, findings, target_url=normalized.url,
-                        commit_sha=commit_sha, issue_urls=issue_urls,
+                        sid,
+                        subject,
+                        findings,
+                        target_url=normalized.url,
+                        commit_sha=commit_sha,
+                        issue_urls=issue_urls,
                     )
                 )
         if output is not None:
             atomic_write(
                 output,
-                json.dumps([f.to_dict() | {"issueUrl": issue_urls.get(f.fingerprint)} for f in findings],
-                           indent=2, ensure_ascii=False) + "\n",
+                json.dumps(
+                    [f.to_dict() | {"issueUrl": issue_urls.get(f.fingerprint)} for f in findings],
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
             )
     except (AuditError, SecmanIntegrationError, TargetError, OSError) as error:
         error_console.print(f"[red]Audit import failed:[/red] {escape(str(error))}")
         raise typer.Exit(2) from error
     table = Table("Severity", "Verdict", "Location", "Title", "Issue")
     for item in findings:
-        table.add_row(item.severity.value, item.verdict, item.location, escape(item.title),
-                      issue_urls.get(item.fingerprint, ""))
+        table.add_row(
+            item.severity.value,
+            item.verdict,
+            item.location,
+            escape(item.title),
+            issue_urls.get(item.fingerprint, ""),
+        )
     console.print(table)
-    console.print(f"{len(findings)} finding(s); github={'yes' if push_to_github else 'no'} "
-                  f"secman={'yes' if push_to_secman else 'no'}")
+    console.print(
+        f"{len(findings)} finding(s); github={'yes' if push_to_github else 'no'} "
+        f"secman={'yes' if push_to_secman else 'no'}"
+    )
 
 
 def _scanner_id_from_env(variable: str) -> int:
@@ -1026,29 +1353,75 @@ def history_export(
     console.print(f"JSON report: {output}")
 
 
-
-
 @app.command("delivery")
 def delivery_command(
     action: Annotated[str, typer.Argument(help="status, retry, upload, or quarantine")],
-    report: Annotated[Path | None, typer.Option("--report")] = None,
-    scanner_id: Annotated[int | None, typer.Option("--scanner-id")] = None,
-    mode: Annotated[str, typer.Option("--mode")] = "security",
-    defer: Annotated[bool, typer.Option("--defer")] = False,
+    report: Annotated[
+        Path | None, typer.Option("--report", help="upload: saved JSON report (<= 16 MiB).")
+    ] = None,
+    scanner_id: Annotated[
+        int | None,
+        typer.Option("--scanner-id", help="upload: SecMan scanner ID (not with --direct)."),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="Scanner-based upload: security, security-extended or visual. "
+            "With --direct additionally pqc.",
+        ),
+    ] = "security",
+    direct: Annotated[
+        bool,
+        typer.Option(
+            "--direct",
+            help="upload: send the report's targets via the direct-runs endpoint "
+            "(no --scanner-id). Saved reports never resolve findings (completeCoverage=false).",
+        ),
+    ] = False,
+    defer: Annotated[
+        bool, typer.Option("--defer", help="Queue only; do not contact SecMan.")
+    ] = False,
     resume_blocked: Annotated[bool, typer.Option("--resume-blocked")] = False,
     delivery_id: Annotated[str | None, typer.Option("--delivery-id")] = None,
 ) -> None:
-    """Upload a saved JSON report or recover durable deliveries without rescanning."""
-    from .delivery import enqueue, queue_path, synchronize
+    """Upload a saved JSON report or recover durable deliveries without rescanning.
+
+    status: list the queue. retry: send pending records (scanner-based and direct). upload
+    --report FILE (--scanner-id ID | --direct) [--mode ...]: enqueue and send a saved report.
+    quarantine --delivery-id ID: park a permanently blocked record.
+
+    Example: secman-web-check delivery upload --report scan-output/<run>.json --direct --mode pqc
+    """
+    from .delivery import enqueue, enqueue_direct, queue_path, synchronize
     from .integration_outbox import DeliveryError, Outbox
 
-    if action not in {"status", "retry", "upload", "quarantine"} or mode not in {"security", "security-extended", "visual"}:
+    if action not in {"status", "retry", "upload", "quarantine"} or mode not in {
+        "security",
+        "security-extended",
+        "visual",
+        "pqc",
+    }:
         raise typer.BadParameter("Choose status/retry/upload/quarantine and a supported mode")
     try:
         if action == "upload":
-            if report is None or scanner_id is None or report.stat().st_size > 16 * 1024 * 1024:
-                raise ValueError("A bounded JSON report and scanner ID are required")
-            enqueue(json.loads(report.read_text()), scanner_id, mode)
+            if direct:
+                if (
+                    report is None
+                    or scanner_id is not None
+                    or report.stat().st_size > 16 * 1024 * 1024
+                ):
+                    raise ValueError("A bounded JSON report and no scanner ID are required")
+                enqueue_direct(json.loads(report.read_text()), mode)
+            else:
+                if (
+                    report is None
+                    or scanner_id is None
+                    or mode == "pqc"
+                    or report.stat().st_size > 16 * 1024 * 1024
+                ):
+                    raise ValueError("A bounded JSON report and scanner ID are required")
+                enqueue(json.loads(report.read_text()), scanner_id, mode)
         queue = Outbox(queue_path())
         try:
             if action == "quarantine":
@@ -1063,7 +1436,11 @@ def delivery_command(
         finally:
             queue.close()
         typer.echo(json.dumps(rows))
-        if action in {"retry", "upload"} and not defer and any(row['state'] not in {'delivered', 'quarantined'} for row in rows):
+        if (
+            action in {"retry", "upload"}
+            and not defer
+            and any(row["state"] not in {"delivered", "quarantined"} for row in rows)
+        ):
             raise typer.Exit(2)
     except (DeliveryError, ValueError, OSError):
         error_console.print("Delivery failed; inspect retained queue and configuration.")

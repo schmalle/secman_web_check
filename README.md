@@ -158,6 +158,32 @@ Scan the example target list and write every format:
   --fail-on medium
 ```
 
+Check only post-quantum TLS readiness for a host list and print just the aggregate
+summary (no HTTP checks, no per-target output):
+
+```bash
+./scripts/scan-list.sh --pqc-only --summary "$HOME/hosts.txt" -- --fail-on none
+```
+
+`--pqc-only` and `--summary` are also scanner options (`secman-web-check scan
+--pqc-only --summary ...`); `--summary` works with every scan. PQC-only runs can be
+uploaded only with `--secman-direct`. See [CLI reference](docs/CLI.md#post-quantum-readiness-only-and-summary-output).
+
+Find subdomains from Certificate Transparency logs (crt.sh), check their post-quantum
+TLS readiness and import the result into SecMan's "PQC readiness" view without registering
+a scanner (token needs `ADMIN` or `VULN`; only `ADMIN` auto-creates unknown assets):
+
+```bash
+export SECMAN_URL=https://secman.example.org SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+secman-web-check scan --targets-from-crtsh example.com --pqc-only \
+  --push-to-secman --secman-direct
+```
+
+Only the domain is sent to crt.sh; names must resolve and pass the address policy, and at
+most `--crtsh-max-targets` (default 100) are scanned. See
+[SecMan integration](docs/SECMAN.md#direct-import-no-scanner-registration) and
+[Safety](docs/SAFETY.md#certificate-transparency-discovery).
+
 Run the documented active probe allowlist:
 
 ```bash
@@ -287,7 +313,8 @@ While a scan runs, progress goes to stderr: one phase line per scan pass (`Secur
 scan` / `Visual scan`) followed by one line per finished target with its status,
 finding and error counts, and duration. Interactive terminals additionally show a live
 progress bar. Reports stay on stdout and in the output directory, so piping stdout
-remains clean.
+remains clean. With `--summary`, the per-target lines and the per-target terminal report
+are replaced by one aggregate summary block on stdout.
 
 `--format` is repeatable and accepts `terminal`, `json`, `sarif`, `html`, or `all`.
 Terminal is the default. JSON uses schema version `1.3`; SARIF uses version `2.1.0`;
@@ -345,6 +372,10 @@ See [MariaDB setup](docs/DATABASE.md) before applying the example grants.
 
 ## Optional SecMan upload
 
+Shortest path: `--push-to-secman --secman-direct` needs no scanner registration or scanner
+IDs ([direct import](docs/SECMAN.md#direct-import-no-scanner-registration)). The scanner-based
+flow below gives administrators explicit asset binding.
+
 Register separate SecMan scanners for independent lifecycle snapshots: source
 `WEB_SECURITY` for baseline security and a second `WEB_SECURITY` registration for
 extended security checks, plus source `VISUAL` for visual results. Assign the same
@@ -400,6 +431,12 @@ secret:
   --secret-id prod/secman/web-check -- \
   https://example.com --scan-mode both --format json --fail-on none
 ```
+
+`scripts/scan-single.sh` and `scripts/scan-list.sh` do the same directly, so a scan and
+its upload are one command: `--push-to-secman` with `--secman-url`,
+`--secman-security-scanner-id` and `--secman-token-file`; `--env-file FILE` (Proton Pass);
+`--secret-id ID` (AWS); or `--defer-secman` to queue. Tokens are never command-line
+values. Run `./scripts/scan-list.sh --help` for examples; see [SecMan integration](docs/SECMAN.md).
 
 ## Development and verification
 

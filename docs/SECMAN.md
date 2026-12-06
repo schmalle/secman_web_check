@@ -1,5 +1,114 @@
 # SecMan REST integration
 
+## Direct import (no scanner registration)
+
+`--push-to-secman --secman-direct` (or `SECMAN_DIRECT=1`) uploads each target's snapshot
+to `POST /api/integrations/v1/direct-runs`. No scanner is registered, no scanner ID is
+configured and no subject discovery call is made; SecMan resolves the asset from the
+target host itself. The scanner-based flow in the rest of this document remains available
+and is the right choice when an administrator wants to bind specific assets and service
+users to a scanner, or to use `--targets-from-secman`.
+
+```bash
+export SECMAN_URL=https://secman.example.org
+export SECMAN_TOKEN="$(cat ~/.config/secman/token)"   # or SECMAN_USERNAME + SECMAN_PASSWORD
+secman-web-check scan example.com --push-to-secman --secman-direct
+# PQC readiness for every host found in Certificate Transparency logs:
+secman-web-check scan --targets-from-crtsh example.com --pqc-only \
+  --push-to-secman --secman-direct
+```
+
+### Roles and asset resolution
+
+| Caller role | Host known and visible | Host unknown or invisible |
+| --- | --- | --- |
+| `ADMIN` | run is recorded | asset is auto-created (`uri` = target URL, `cloudAccountId` = account number, caller recorded as creator) |
+| `VULN` | run is recorded | `404 Integration resource not found`; no existence leak, no asset created |
+
+Any other role receives `403`. The host name (lower-cased `targetUrl` host) is matched
+against asset names case-insensitively. With `--targets-csv`, the row's account number is
+sent as `awsAccountNumber` and narrows the match by `cloudAccountId`, so a same-name asset
+in another account is never selected. Visibility is SecMan's normal stored-record asset
+access. More than one accessible match fails with `409` rather than guessing.
+
+### Per-mode system scanners
+
+SecMan lazily creates one internal system scanner per mode on first use
+(`secman-web-check direct (<mode>)`, stale after 24 h). An administrator can disable one in
+the scanner settings; a disabled scanner answers `403`.
+
+| `mode` | System scanner | Source | Sent when |
+| --- | --- | --- | --- |
+| `security` | `web-check-direct:security` | `WEB_SECURITY` | baseline scan (default) |
+| `security-extended` | `web-check-direct:security-extended` | `WEB_SECURITY` | `--active`, `--crawl`, `--tls-vulnerabilities`, JS/browser/AI/review options |
+| `visual` | `web-check-direct:visual` | `VISUAL` | `--scan-mode visual`; with `both` a separate run per mode |
+| `pqc` | `web-check-direct:pqc` | `WEB_SECURITY` | `--pqc-only` |
+
+The scanners are separate because each owns an independent finding lifecycle: a complete
+snapshot resolves findings of *its own* scanner that are absent from it. A PQC-only scan
+covers just `WEB-TLS-PQC-KEX-MISSING` and `WEB-TLS-PQC-KEX-NOT-PREFERRED`; sending it to the
+`security` scanner would resolve every other open finding. Hence `--pqc-only` is accepted
+only with `--secman-direct`, and `--pqc-only` with scanner-based upload is still rejected.
+Lifecycle consequence: a SUCCESS, complete PQC run resolves earlier PQC findings that no
+longer apply. Baseline `security` runs resolve only under the same approved-profile
+conditions as scanner-based uploads (`SECMAN_BASELINE_PROFILE_SHA256`, HTTP 200, no
+redirect, no query); `security-extended` and `visual` never resolve by absence.
+`delivery upload --direct` (saved reports) never resolves (`completeCoverage=false`).
+
+### PQC readiness view
+
+The `pqc` block of a run (and of ordinary scanner-based `WEB_SECURITY` runs) is stored as
+the latest observation per asset endpoint (host and port) and shown in SecMan under
+Vulnerability Management, Inventory, "PQC readiness". Statuses: `PQ_PREFERRED` (server
+selects a hybrid ML-KEM group even when classical groups are offered), `PQ_SUPPORTED`
+(accepts hybrid ML-KEM when it is the only offer, prefers classical), `CLASSICAL_ONLY`
+(TLS 1.3 without hybrid ML-KEM; harvest-now-decrypt-later exposure), `NO_TLS13`
+(no standard PQ key exchange possible) and `INCONCLUSIVE` (never proof either way).
+FAILED and SKIPPED runs do not update it, and an older run never overwrites a newer one.
+
+### Request and response
+
+Body shape: [tests/fixtures/integration-direct-run-v1.json](../tests/fixtures/integration-direct-run-v1.json)
+(an exact copy of SecMan's `docs/contracts/integration-direct-run-v1.json`; a test pins
+its key set). Top-level keys: `mode`, `targetUrl` (no query or fragment), `awsAccountNumber`
+(`null` or 9-12 digits), `runKey` (`secman-web-check-direct-v1:` + SHA-256 of the canonical
+body, so identical content replays idempotently), `status`, `completeCoverage`,
+`startedAt`, `completedAt`, `metadataJson`, `findings` (at most 500, same objects as
+`/runs`), `inventory` (security modes only, else `null`) and `pqc` (`null` for `visual`
+or when no probe ran; `endpoint` is `https://host:port/`).
+
+```json
+{ "runId": 1, "scannerId": 7, "subjectId": 12, "assetId": 34, "assetCreated": true,
+  "status": "SUCCESS", "accepted": 1, "resolved": 0, "replayed": false }
+```
+
+| HTTP | Meaning | Client handling |
+| --- | --- | --- |
+| 400 | invalid body (mode, URL, account number, pqc fields) | permanent; record blocked |
+| 403 | role is not ADMIN/VULN, or the mode's system scanner is disabled | permanent |
+| 404 | non-admin caller cannot see the host (or no such asset) | permanent |
+| 409 | ambiguous asset match, stale snapshot, or `runKey` reused with different content | permanent |
+| 408, 429, 5xx, network error | transient | retried with backoff (`Retry-After` honoured) |
+
+### Durable delivery
+
+Direct uploads use the same private outbox as scanner-based ones: `--defer-secman` queues
+without contacting SecMan, `delivery retry` sends pending direct records to `direct-runs`
+(blocking is isolated per mode and target; the acknowledgement must carry an integer
+`runId`), and an existing queue of scanner-based records keeps working unchanged (no
+schema change). Saved reports:
+
+```bash
+secman-web-check delivery upload --report scan-output/RUN.json --direct --mode pqc
+secman-web-check delivery upload --report scan-output/RUN.json --direct --mode security --defer
+```
+
+`--mode` is `security`, `security-extended`, `visual` or (with `--direct`) `pqc`; `--direct`
+and `--scanner-id` are mutually exclusive. With `--mode pqc` only the two PQC findings of
+the report are forwarded.
+
+## Scanner-based integration
+
 SecMan upload is disabled unless `--push-to-secman` is supplied. This is the direct
 result-import path; no separate export/import step is required.
 
@@ -63,6 +172,68 @@ combined run submits two atomic snapshots; the merged local report is not upload
 a third snapshot. This prevents a security-only run from resolving visual findings, or
 the reverse. `SECMAN_SCANNER_ID` remains a compatibility fallback only for a
 single-mode baseline or visual run.
+
+## Saving results to SecMan from the wrapper scripts
+
+`scripts/scan-single.sh` and `scripts/scan-list.sh` accept the same SecMan options, so one
+command scans and saves. Nothing is uploaded unless you ask. Choose **one** credential
+source. `./scripts/scan-list.sh --help` prints the same options with examples.
+
+| Source | Options | Notes |
+| --- | --- | --- |
+| Environment / command-line parameters | `--push-to-secman`, `--secman-url`, `--secman-security-scanner-id`, `--secman-extended-scanner-id`, `--secman-visual-scanner-id`, `--secman-scanner-id`, `--secman-username`, `--secman-token-file`, `--secman-password-file` | Flags override same-named `SECMAN_*` variables |
+| Proton Pass CLI | `--env-file FILE` | `pass://` references resolved by `pass-cli run`; implies upload; `SECMAN_PASS_CLI` selects the executable |
+| AWS Secrets Manager | `--secret-id ID [--region REGION]` | One JSON secret with allowlisted `SECMAN_*` keys; implies upload |
+| Any | `--defer-secman` | Queue locally, upload later with `secman-web-check delivery retry`; implies upload |
+
+There is deliberately no `--secman-token` or `--secman-password` flag: command-line
+arguments are visible to every local user in `ps` and end up in shell history. Put the
+token or password in a `0600` file and pass `--secman-token-file` /
+`--secman-password-file` (first line is used), or export the environment variable.
+`--secman-*` parameters cannot be combined with `--env-file` or `--secret-id`; the
+wrapper stops with exit 2 rather than guess which value wins. Everything after `--` goes
+to `secman-web-check scan` unchanged.
+
+```bash
+# 1. Command-line parameters (token from a 0600 file)
+./scripts/scan-list.sh --push-to-secman \
+  --secman-url https://secman.example.org \
+  --secman-security-scanner-id 41 \
+  --secman-token-file ~/.config/secman/token \
+  targets.txt -- --fail-on none
+
+# 1b. SECMAN_* already exported
+./scripts/scan-single.sh --push-to-secman example.com -- --format json
+
+# 2. Proton Pass CLI
+cp examples/secman-proton-pass.env .env && pass-cli login
+./scripts/scan-list.sh --env-file .env targets.txt -- --scan-mode both
+
+# 3. AWS Secrets Manager
+./scripts/scan-single.sh --secret-id prod/secman/web-check --region eu-central-1 example.com
+
+# Scan now, upload later (only SECMAN_URL is needed now)
+./scripts/scan-list.sh --defer-secman --secman-url https://secman.example.org targets.txt
+secman-web-check delivery retry
+```
+
+### Start scripts for `scan-list.sh`
+
+Two launchers fix the credential source so a list scan needs only the target file. Both
+upload to SecMan, forward every other `scan-list.sh` option, and have `--help` with examples.
+
+```bash
+# Proton Pass: env file = --env-file, else $SECMAN_WEB_CHECK_PASS_ENV_FILE, else ./.env
+./scripts/scan-list-proton-pass.sh targets.txt -- --fail-on none
+
+# AWS Secrets Manager: secret = --secret-id, else $SECMAN_WEB_CHECK_AWS_SECRET_ID
+# region = --region, else $SECMAN_WEB_CHECK_AWS_REGION, else the AWS CLI default
+./scripts/scan-list-aws-secrets.sh --secret-id prod/secman/web-check \
+  --region eu-central-1 --summary targets.txt -- --scan-mode both
+```
+
+The older `scan-with-proton-pass.sh` and `scan-with-aws-secrets.py` remain and are what
+`--env-file` and `--secret-id` call into.
 
 ## Proton Pass credentials
 

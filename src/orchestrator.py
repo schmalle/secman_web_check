@@ -19,6 +19,7 @@ from .agent import _SYSTEM, AgentOptions, run_agent
 from .browser_discovery import BrowserDiscoveryOptions, discover_browser
 from .checks import CheckContext, evaluate_passive
 from .checks.active import ACTIVE_PROBES, run_active_checks
+from .checks.content import security_txt_is_plain_text
 from .checks.redirects import check_redirects
 from .components import (
     detect_components,
@@ -32,17 +33,28 @@ from .crawler import CrawlOptions, crawl, origin
 from .discovery import discover_paths
 from .external_profile import ExternalProfile
 from .external_scanners import scan_with_external
-from .http import CollectionError, HttpCollector, RequestBudget
+from .http import (
+    BROWSER_PROBE_USER_AGENT,
+    BrowserRedirectDenied,
+    CollectionError,
+    HttpCollector,
+    RequestBudget,
+    UnresolvedHostError,
+)
 from .intelligence import AdvisorySnapshot
 from .javascript import inventory_javascript
 from .models import (
     AnalysisStage,
     ApiOperation,
+    BrowserHttpObservation,
+    BrowserNavigationDiagnostic,
     CheckExecution,
     CoverageSummary,
     ExposureObservation,
     Finding,
     JavaScriptAsset,
+    PqcObservation,
+    PqcStatus,
     Reachability,
     ScanRun,
     TargetResult,
@@ -50,8 +62,14 @@ from .models import (
     public_url,
 )
 from .provider import POLICY_VERSION
-from .targets import AddressDenied, AddressPolicy, NormalizedTarget, normalize_target
-from .tls import TlsScanner
+from .targets import (
+    AddressDenied,
+    AddressPolicy,
+    NormalizedTarget,
+    TargetError,
+    normalize_target,
+)
+from .tls import TlsScanner, pqc_executions, pqc_findings
 from .traffic import TrafficController, traffic_run
 
 ProgressCallback = Callable[[int, int, TargetResult], None]
@@ -118,7 +136,7 @@ def scan_target(
         responses = http.collect(target)
         response = responses[-1]
         effective_target = normalize_target(response.url)
-    except (AddressDenied, CollectionError):
+    except (AddressDenied, CollectionError) as error:
         return TargetResult(
             target=target,
             status=TargetStatus.FAILED,
@@ -129,7 +147,11 @@ def scan_target(
                 http_status=None,
                 redirect_count=0,
             ),
-            errors=("HTTP collection failed or target address was denied",),
+            errors=(
+                str(error)
+                if isinstance(error, UnresolvedHostError)
+                else "HTTP collection failed or target address was denied",
+            ),
             complete=False,
             started_at=started,
             completed_at=datetime.now(UTC),
@@ -142,12 +164,33 @@ def scan_target(
         security_txt = http.with_max_body_bytes(min(config.max_body_bytes, 65_536)).collect(
             _security_txt_target(effective_target)
         )[-1]
-        if security_txt.truncated:
+        if security_txt.truncated and security_txt_is_plain_text(security_txt):
             errors.append("security.txt exceeded the configured limit")
     except (AddressDenied, CollectionError):
         errors.append("security.txt collection failed")
 
     context = CheckContext(response=response, security_txt=security_txt)
+    browser_http = None
+    if (
+        isinstance(http, HttpCollector)
+        and len(responses) == 1
+        and response.redirect_url is None
+        and response.blocked_redirect_reason is None
+        and (context.is_html or response.status_code in {401, 403})
+    ):
+        try:
+            scoped = http.with_allowed_origins(frozenset({origin(target.url)}))
+            browser_response, destination = scoped.collect_one(
+                target, user_agent=BROWSER_PROBE_USER_AGENT
+            )
+            browser_http = BrowserHttpObservation(
+                browser_response.status_code,
+                urlsplit(destination).hostname if destination else None,
+            )
+        except BrowserRedirectDenied as error:
+            browser_http = BrowserHttpObservation(error.status_code, error.hostname)
+        except CollectionError:
+            browser_http = BrowserHttpObservation()
     findings = list(check_redirects(responses))
     checked, initial_executions = evaluate_passive(context)
     findings.extend(checked)
@@ -273,11 +316,14 @@ def scan_target(
 
     tls_failed = False
     tls_findings: tuple[Finding, ...] = ()
+    pqc: PqcObservation | None = None
+    # A redirect to another host (e.g. an identity provider) is out of scope for TLS.
+    tls_target = effective_target if effective_target.host == target.host else target
     try:
-        tls_evidence, tls_findings = tls.scan(effective_target)
+        tls_evidence, tls_findings = tls.scan(tls_target)
         findings.extend(tls_findings)
         executions.append(
-            outcome("tls:inventory", effective_target.url, tls_findings)
+            outcome("tls:inventory", tls_target.url, tls_findings)
             if target.scheme == "https" and not tls_evidence.errors
             else CheckExecution(
                 "tls:inventory", target.url, "failed" if tls_evidence.errors else "unsupported"
@@ -285,6 +331,7 @@ def scan_target(
         )
         tls_failed = bool(tls_evidence.errors)
         errors.extend(tls_evidence.errors)
+        pqc = tls_evidence.pqc
     except (AddressDenied, OSError, RuntimeError, StopIteration, ValueError):
         errors.append("TLS analysis failed")
         tls_failed = True
@@ -301,7 +348,7 @@ def scan_target(
     for rule_id in sorted(vulnerability_rules):
         state = (
             "unsupported"
-            if effective_target.scheme != "https"
+            if tls_target.scheme != "https"
             else "skipped"
             if not config.tls_vulnerabilities
             else "failed"
@@ -313,7 +360,7 @@ def scan_target(
         executions.append(
             CheckExecution(
                 rule_id,
-                effective_target.url,
+                tls_target.url,
                 state,
                 tuple(
                     identifier
@@ -324,6 +371,12 @@ def scan_target(
                 "Separate TLS vulnerability opt-in" if state == "skipped" else "",
             )
         )
+    pqc_states = pqc_executions(tls_target, pqc, tls_findings)
+    executions.extend(pqc_states)
+    # SecMan resolves absent findings for complete targets; per-rule states are local only.
+    failed_pqc = next((item for item in pqc_states if item.state == "failed"), None)
+    if failed_pqc is not None and not tls_failed:
+        errors.append(f"Post-quantum TLS probe inconclusive: {failed_pqc.reason}")
     components = list(detect_components(response))
     findings.extend(
         advisory_snapshot.findings(tuple(components), target.url)
@@ -371,9 +424,15 @@ def scan_target(
                 if advisory_snapshot
                 else find_component_vulnerabilities(page_components, page.url)
             )
+    browser_navigation_observed = None
+    browser_navigation_diagnostic = None
+    browser_navigation_hops: tuple[str, ...] = ()
     if browser_options is not None and optional_scope_allowed:
         try:
             rendered = discover_browser(effective_target, config, browser_options, traffic)
+            browser_navigation_observed = rendered.browser_navigation_observed
+            browser_navigation_diagnostic = rendered.browser_navigation_diagnostic
+            browser_navigation_hops = rendered.browser_navigation_hops
             errors.extend(rendered.errors)
             api_operations = tuple(dict.fromkeys((*api_operations, *rendered.operations)))
             for page in rendered.pages:
@@ -406,6 +465,7 @@ def scan_target(
                 )
             )
         except (OSError, RuntimeError, TimeoutError, ValueError):
+            browser_navigation_diagnostic = BrowserNavigationDiagnostic("browser-failure")
             errors.append("Browser discovery failed or exhausted its budget")
             executions.append(CheckExecution("browser:discovery", target.url, "exhausted"))
     else:
@@ -498,8 +558,65 @@ def scan_target(
             body_length=len(response.body),
         ),
         inventory_complete=inventory_response_is_complete(response) and coverage.crawl_complete,
+        browser_navigation_observed=browser_navigation_observed,
+        browser_navigation_diagnostic=browser_navigation_diagnostic,
+        browser_navigation_hops=browser_navigation_hops,
+        browser_http=browser_http,
+        pqc=pqc,
         errors=tuple(dict.fromkeys(errors)),
         complete=complete,
+        started_at=started,
+        completed_at=datetime.now(UTC),
+    )
+
+
+def scan_pqc_target(
+    target: NormalizedTarget,
+    config: ScannerConfig,
+    *,
+    tls_scanner: TlsScanner | None = None,
+    traffic: TrafficController | None = None,
+) -> TargetResult:
+    """Probe only post-quantum TLS key-exchange readiness; no HTTP or SSLyze traffic."""
+    started = datetime.now(UTC)
+    if target.scheme != "https":
+        return TargetResult(
+            target=target,
+            status=TargetStatus.FAILED,
+            coverage=CoverageSummary(executions=pqc_executions(target, None, ())),
+            errors=("Post-quantum TLS readiness requires an HTTPS target",),
+            complete=False,
+            started_at=started,
+            completed_at=datetime.now(UTC),
+        )
+    tls = tls_scanner if tls_scanner is not None else TlsScanner(config, traffic=traffic)
+    try:
+        pqc = tls.probe_readiness(target)
+    except (OSError, RuntimeError, ValueError):  # AddressDenied is a ValueError
+        return TargetResult(
+            target=target,
+            status=TargetStatus.FAILED,
+            coverage=CoverageSummary(executions=pqc_executions(target, None, ())),
+            errors=("Post-quantum TLS probe failed or target address was denied",),
+            complete=False,
+            started_at=started,
+            completed_at=datetime.now(UTC),
+        )
+    findings = pqc_findings(target, pqc)
+    errors = (
+        (f"Post-quantum TLS probe inconclusive: {pqc.reason}",)
+        if pqc.status is PqcStatus.INCONCLUSIVE
+        else ()
+    )
+    return TargetResult(
+        target=target,
+        status=TargetStatus.PARTIAL if errors else TargetStatus.SUCCESS,
+        findings=findings,
+        coverage=CoverageSummary(executions=pqc_executions(target, pqc, findings)),
+        pqc=pqc,
+        errors=errors,
+        # Only the PQC rules ran: SecMan must never resolve other findings by absence.
+        complete=False,
         started_at=started,
         completed_at=datetime.now(UTC),
     )
@@ -511,9 +628,12 @@ def _target_worker(
     # Own a process group so timeout cleanup also stops optional scanner subprocesses.
     if os.name == "posix":
         os.setsid()
+    result: TargetResult | None = None
     try:
         operation = options.pop("_operation", "security")
-        if operation == "visual":
+        if operation == "pqc":
+            result = scan_pqc_target(target, config, **options)
+        elif operation == "visual":
             import asyncio
 
             from .visual import _scan_visual_async
@@ -523,9 +643,14 @@ def _target_worker(
             ).targets[0]
         else:
             result = scan_target(target, config, **options)
-        connection.send(result)
     except Exception:  # noqa: BLE001 - return only sanitized parent-owned failures
-        connection.send(None)
+        import sys, traceback; traceback.print_exc(file=sys.stderr)  # DEBUG-TEMP
+        result = None
+    try:
+        connection.send(result)
+    except OSError:
+        # The parent stopped waiting (deadline or cancellation) and already recorded it.
+        pass
     finally:
         connection.close()
 
@@ -594,6 +719,27 @@ def _bounded_scan_target(
             process.close()
 
 
+def external_redirect_targets(
+    targets: tuple[NormalizedTarget, ...], results: list[TargetResult | None]
+) -> tuple[NormalizedTarget, ...]:
+    """Root URLs of redirect destinations on hosts outside ``targets``, each listed once."""
+    seen = {origin(target.url) for target in targets}
+    extra: list[NormalizedTarget] = []
+    for result in results:
+        if result is None or result.exposure is None or not result.exposure.effective_url:
+            continue
+        effective = result.exposure.effective_url
+        try:
+            destination = origin(effective)
+        except TargetError:
+            continue
+        if destination in seen or urlsplit(destination).hostname == result.target.host:
+            continue
+        seen.add(destination)
+        extra.append(normalize_target(destination + "/"))
+    return tuple(extra)
+
+
 def scan_all(
     targets: tuple[NormalizedTarget, ...],
     config: ScannerConfig,
@@ -610,8 +756,15 @@ def scan_all(
     browser_options: BrowserDiscoveryOptions | None = None,
     api_operations: tuple[ApiOperation, ...] = (),
     advisory_snapshot: AdvisorySnapshot | None = None,
+    follow_external_redirects: bool = False,
+    pqc_only: bool = False,
 ) -> ScanRun:
-    """Scan a bounded target list concurrently without cancelling sibling targets."""
+    """Scan a bounded target list concurrently without cancelling sibling targets.
+
+    With ``follow_external_redirects``, every other host the targets finally redirected
+    to is scanned once afterwards, however many targets redirected to it. ``pqc_only``
+    replaces the whole security scan with the post-quantum TLS readiness probe.
+    """
     if traffic is None:
         with traffic_run(config) as shared:
             return scan_all(
@@ -629,14 +782,23 @@ def scan_all(
                 browser_options=browser_options,
                 api_operations=api_operations,
                 advisory_snapshot=advisory_snapshot,
+                follow_external_redirects=follow_external_redirects,
+                pqc_only=pqc_only,
             )
     started = datetime.now(UTC)
-    completed = 0
+    pending: list[NormalizedTarget] = list(targets)
     results: list[TargetResult | None] = [None] * len(targets)
-    with ThreadPoolExecutor(max_workers=config.concurrency) as executor:
+
+    def run_batch(executor: ThreadPoolExecutor, batch: tuple[NormalizedTarget, ...]) -> bool:
+        """Scan one batch into ``results``; return False when the run was interrupted."""
+        offset = len(results) - len(batch)
         future_indexes = {}
-        for index, target in enumerate(targets):
-            if (
+        for index, target in enumerate(batch, start=offset):
+            if pqc_only:
+                future = executor.submit(
+                    _bounded_scan_target, target, config, traffic=traffic, _operation="pqc"
+                )
+            elif (
                 browser_options is not None
                 or bool(api_operations)
                 or advisory_snapshot is not None
@@ -673,7 +835,7 @@ def scan_all(
                 except Exception:  # noqa: BLE001 - isolate unexpected failure to one target
                     now = datetime.now(UTC)
                     result = TargetResult(
-                        target=targets[index],
+                        target=pending[index],
                         status=TargetStatus.FAILED,
                         errors=("Unexpected target scan failure",),
                         complete=False,
@@ -681,9 +843,9 @@ def scan_all(
                         completed_at=now,
                     )
                 results[index] = result
-                completed += 1
+                completed = sum(item is not None for item in results)
                 if progress is not None:
-                    progress(completed, len(targets), result)
+                    progress(completed, len(pending), result)
         except KeyboardInterrupt:
             traffic.cancel()
             for future, index in future_indexes.items():
@@ -694,18 +856,33 @@ def scan_all(
                             results[index] = future.result()
                         except Exception:  # noqa: BLE001 - preserve sibling results during cancellation
                             results[index] = TargetResult(
-                                targets[index],
+                                pending[index],
                                 TargetStatus.FAILED,
                                 errors=("Unexpected target scan failure",),
                                 complete=False,
                             )
                     else:
                         results[index] = TargetResult(
-                            targets[index],
+                            pending[index],
                             TargetStatus.FAILED,
                             errors=("Run cancelled",),
                             complete=False,
                         )
+            return False
+        return True
+
+    workers = (
+        min(config.concurrency, 4)
+        if browser_options is not None and browser_options.redirect_only
+        else config.concurrency
+    )
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        if run_batch(executor, tuple(targets)) and follow_external_redirects and not pqc_only:
+            extra = external_redirect_targets(targets, results)
+            if extra:
+                pending.extend(extra)
+                results.extend([None] * len(extra))
+                run_batch(executor, extra)
     return ScanRun(
         run_id=str(uuid4()),
         targets=tuple(result for result in results if result is not None),
@@ -713,6 +890,7 @@ def scan_all(
         completed_at=datetime.now(UTC),
         manifest_json=manifest(
             config,
+            pqcOnly=pqc_only,
             javascript=javascript,
             dirbuster=dirbuster,
             scriptOrigins=sorted(script_origins),
@@ -722,6 +900,7 @@ def scan_all(
                 "maxPages": browser_options.max_pages,
                 "maxDepth": browser_options.max_depth,
                 "origins": sorted(browser_options.allowed_origins),
+                "redirectOnly": browser_options.redirect_only,
             },
             api=[
                 {
@@ -757,7 +936,9 @@ def scan_all(
                 "maxCalls": agent_options.max_calls,
             },
         ),
-        profile="security:"
+        profile="pqc-only"
+        if pqc_only
+        else "security:"
         + (
             ",".join(
                 name
@@ -765,7 +946,12 @@ def scan_all(
                     (config.active, "active"),
                     (config.tls_vulnerabilities, "tls-vulnerabilities"),
                     (javascript, "javascript"),
-                    (browser_options is not None, "browser"),
+                    (
+                        browser_options is not None,
+                        "browser-redirects"
+                        if browser_options is not None and browser_options.redirect_only
+                        else "browser",
+                    ),
                     (crawl_options is not None, "crawl"),
                     (dirbuster, "dirbuster"),
                     (bool(external_scanners), "external"),
@@ -778,4 +964,4 @@ def scan_all(
     )
 
 
-__all__ = ["ProgressCallback", "scan_all", "scan_target"]
+__all__ = ["ProgressCallback", "scan_all", "scan_pqc_target", "scan_target"]

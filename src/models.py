@@ -38,6 +38,14 @@ class Reachability(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class PqcStatus(StrEnum):
+    PQ_PREFERRED = "PQ_PREFERRED"
+    PQ_SUPPORTED = "PQ_SUPPORTED"
+    CLASSICAL_ONLY = "CLASSICAL_ONLY"
+    NO_TLS13 = "NO_TLS13"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
 def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
@@ -176,6 +184,28 @@ class DetectedComponent:
 
 
 @dataclass(frozen=True, slots=True)
+class PqcObservation:
+    """Post-quantum readiness of one HTTPS endpoint (one pinned IP)."""
+
+    status: PqcStatus
+    ip: str
+    tls13: bool | None = None
+    pq_group: str | None = None  # hybrid ML-KEM group the server accepts
+    preferred_group: str | None = None  # group chosen when hybrid and classical are offered
+    draft_kyber: bool | None = None  # pre-standard X25519Kyber768Draft00 only
+    reason: str = ""
+    certificate_key: str | None = None
+    certificate_signature: str | None = None
+
+    @property
+    def certificate_quantum_vulnerable(self) -> bool | None:
+        """Every RSA/ECDSA/EdDSA key is breakable by a cryptographically relevant QC."""
+        if self.certificate_key is None:
+            return None
+        return self.certificate_key.split("-", 1)[0] in {"RSA", "EC", "Ed25519", "Ed448", "DSA"}
+
+
+@dataclass(frozen=True, slots=True)
 class ExposureObservation:
     configured_url: str
     effective_url: str | None
@@ -189,6 +219,12 @@ class ExposureObservation:
         object.__setattr__(self, "configured_url", public_url(self.configured_url))
         if self.effective_url:
             object.__setattr__(self, "effective_url", public_url(self.effective_url))
+
+    @property
+    def redirect_followed(self) -> bool | None:
+        if self.http_status is None:
+            return None
+        return self.redirect_count > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +313,18 @@ class JavaScriptAsset:
 
 
 @dataclass(frozen=True, slots=True)
+class BrowserNavigationDiagnostic:
+    reason: str
+    hostname: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserHttpObservation:
+    status_code: int | None = None
+    redirect_hostname: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TargetResult:
     target: NormalizedTarget
     status: TargetStatus
@@ -293,6 +341,11 @@ class TargetResult:
     api_operations: tuple[ApiOperation, ...] = ()
     analysis_stages: tuple[AnalysisStage, ...] = ()
     evidence_records: tuple[EvidenceRecord, ...] = ()
+    browser_navigation_observed: bool | None = None
+    browser_navigation_diagnostic: BrowserNavigationDiagnostic | None = None
+    browser_http: BrowserHttpObservation | None = None
+    browser_navigation_hops: tuple[str, ...] = ()
+    pqc: PqcObservation | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "started_at", _utc(self.started_at))

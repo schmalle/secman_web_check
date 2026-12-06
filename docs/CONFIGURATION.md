@@ -5,7 +5,7 @@ the `[scan]` table selected with `--config`, then built-in safe defaults.
 
 | TOML key | Environment variable | Default | Constraint |
 | --- | --- | ---: | --- |
-| `concurrency` | `SECMAN_WEB_CHECK_CONCURRENCY` | `20` | integer >= 1 |
+| `concurrency` | `SECMAN_WEB_CHECK_CONCURRENCY` | `40` | integer >= 1 |
 | `active` | `SECMAN_WEB_CHECK_ACTIVE` | `false` | boolean |
 | `allow_private_targets` | `SECMAN_WEB_CHECK_ALLOW_PRIVATE_TARGETS` | `false` | boolean |
 | `max_body_bytes` | `SECMAN_WEB_CHECK_MAX_BODY_BYTES` | `1048576` | integer >= 1 |
@@ -43,6 +43,9 @@ SecMan environment variables:
   canonical passive profile hash reviewed by the operator; absent/mismatched means
   finding and inventory uploads remain non-terminal.
 - Authentication: `SECMAN_TOKEN`, or both `SECMAN_USERNAME` and `SECMAN_PASSWORD`.
+- Direct import: `SECMAN_DIRECT=1` or `true` is equivalent to `--secman-direct` (requires
+  `--push-to-secman`); no scanner IDs are needed and the account needs the SecMan `ADMIN` or
+  `VULN` role. See [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
 
 Visual analysis environment variables:
 
@@ -89,6 +92,10 @@ For Proton Pass, put only `pass://...` references in an environment file and run
 `./scripts/scan-with-proton-pass.sh`. The wrapper uses `.env` by default, accepts
 `--env-file FILE`, honors `SECMAN_WEB_CHECK_PASS_ENV_FILE`, and can use a custom
 `SECMAN_PASS_CLI` executable. It always adds `--push-to-secman`.
+`scan-single.sh` and `scan-list.sh` expose the same sources as options (`--env-file`,
+`--secret-id/--region`, `--secman-url`, `--secman-*-scanner-id`, `--secman-token-file`,
+`--secman-password-file`, `--push-to-secman`, `--defer-secman`); tokens and passwords are
+never accepted as command-line values. See [SECMAN.md](SECMAN.md).
 
 For production AWS workloads, store an allowlisted JSON object in Secrets Manager and
 run `scripts/scan-with-aws-secrets.py --secret-id NAME -- SCAN_ARGS`. The wrapper uses
@@ -114,9 +121,10 @@ in-process calls do not interrupt a blocked operating-system resolver.
 | TOML key | Environment variable | Default |
 | --- | --- | ---: |
 | `requests_per_second` | `SECMAN_WEB_CHECK_REQUESTS_PER_SECOND` | `1.0` |
-| `global_requests_per_second` | `SECMAN_WEB_CHECK_GLOBAL_REQUESTS_PER_SECOND` | `20.0` |
+| `tls_connections_per_second` | `SECMAN_WEB_CHECK_TLS_CONNECTIONS_PER_SECOND` | `10.0` |
+| `global_requests_per_second` | `SECMAN_WEB_CHECK_GLOBAL_REQUESTS_PER_SECOND` | `400.0` |
 | `per_origin_concurrency` | `SECMAN_WEB_CHECK_PER_ORIGIN_CONCURRENCY` | `1` |
-| `max_operations` | `SECMAN_WEB_CHECK_MAX_OPERATIONS` | `10000` |
+| `max_operations` | `SECMAN_WEB_CHECK_MAX_OPERATIONS` | `500000` |
 | `max_provider_calls` | `SECMAN_WEB_CHECK_MAX_PROVIDER_CALLS` | `50` |
 | `tls_vulnerabilities` | `SECMAN_WEB_CHECK_TLS_VULNERABILITIES` | `false` |
 

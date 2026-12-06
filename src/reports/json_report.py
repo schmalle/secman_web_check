@@ -13,6 +13,7 @@ from ..models import (
     ExposureObservation,
     Finding,
     JavaScriptAsset,
+    PqcObservation,
     ScanRun,
     TargetResult,
     public_url,
@@ -67,8 +68,26 @@ def _exposure_document(exposure: ExposureObservation | None) -> dict[str, Any] |
         "reachability": exposure.reachability.value,
         "httpStatus": exposure.http_status,
         "redirectCount": exposure.redirect_count,
+        "redirectFollowed": exposure.redirect_followed,
         "bodyLength": exposure.body_length,
         "vantagePoint": exposure.vantage_point,
+    }
+
+
+def _pqc_document(pqc: PqcObservation | None) -> dict[str, Any] | None:
+    if pqc is None:
+        return None
+    return {
+        "status": pqc.status.value,
+        "ip": pqc.ip,
+        "tls13": pqc.tls13,
+        "pqGroup": pqc.pq_group,
+        "preferredGroup": pqc.preferred_group,
+        "draftKyber": pqc.draft_kyber,
+        "reason": pqc.reason,
+        "certificateKey": pqc.certificate_key,
+        "certificateSignature": pqc.certificate_signature,
+        "certificateQuantumVulnerable": pqc.certificate_quantum_vulnerable,
     }
 
 
@@ -107,6 +126,22 @@ def _target_document(target: TargetResult) -> dict[str, Any]:
             ],
         },
         "exposure": _exposure_document(target.exposure),
+        "postQuantumTls": _pqc_document(target.pqc),
+        "browserNavigationObserved": target.browser_navigation_observed,
+        "browserNavigationHops": list(target.browser_navigation_hops),
+        "browserHttp": (
+            {
+                "statusCode": target.browser_http.status_code,
+                "redirectHostname": target.browser_http.redirect_hostname,
+            }
+            if target.browser_http is not None
+            else None
+        ),
+        "browserNavigationDiagnostic": (
+            asdict(target.browser_navigation_diagnostic)
+            if target.browser_navigation_diagnostic is not None
+            else None
+        ),
         "components": [_component_document(component) for component in target.components],
         "javascriptAssets": [_javascript_document(asset) for asset in target.javascript_assets],
         "errors": list(target.errors),

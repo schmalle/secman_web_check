@@ -31,32 +31,97 @@ Exactly one target source is required:
 | `--targets-file PATH` | UTF-8, one target per line; comments/blanks ignored |
 | `--targets-csv PATH` | Exact `awsAccountNumber,target` header; 9–12 digit account number; whitespace-separated targets allowed in a cell |
 | `--targets-from-secman` | Authorized subjects bound to the selected scanner; requires SecMan configuration |
+| `--targets-from-crtsh DOMAIN` | Subdomains of `DOMAIN` from crt.sh Certificate Transparency data; see below |
+
+### Certificate Transparency discovery (`--targets-from-crtsh`)
+
+`--targets-from-crtsh example.com` queries `https://crt.sh/?q=%25.example.com&output=json&exclude=expired`
+(TLS verified, no redirects, 60 s timeout, 32 MiB response cap) and keeps the names in
+certificate `name_value` fields that are `example.com` or end in `.example.com`. Wildcard
+names, e-mail entries and anything that is not a valid hostname are dropped; the rest is
+de-duplicated, sorted and capped at `--crtsh-max-targets N` (default 100, 1-1000). Each
+name must then resolve in DNS and every answer must pass the normal address policy
+(private ranges still need `--allow-private-targets`); names that do not are skipped and
+listed on stderr, they are not fatal. Each kept name becomes `https://<name>/` and is
+scanned like any other target. A summary line reports found / kept / unresolvable /
+blocked and whether the cap truncated the list. Mutually exclusive with `TARGET`,
+`--targets-file`, `--targets-csv` and `--targets-from-secman`; works with `--pqc-only` and
+`--push-to-secman --secman-direct`. crt.sh learns the queried domain (and your IP); see
+[SAFETY.md](SAFETY.md#certificate-transparency-discovery). Failures (HTTP error, oversize,
+invalid JSON) abort with exit 2. The discovery counts are not stored in the JSON report.
 
 Duplicates are normalized. Conflicting CSV account bindings fail. Invalid list lines
 are skipped with stderr warnings; `--strict` aborts on the first invalid line. Invalid
 headers, unreadable files and all-invalid lists abort. URL credentials/fragments,
-unsupported schemes and denied addresses are rejected. Quote URLs with shell metacharacters.
+unsupported schemes, wildcard host patterns (`*.example.com`) and denied addresses are
+rejected. A target whose hostname has no DNS answer fails with
+`Target hostname did not resolve in DNS`. Quote URLs with shell metacharacters.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--strict` | off | Reject invalid target-file/CSV lines immediately |
 | `--config PATH` | none | Load TOML `[scan]` settings |
 | `--scan-mode security\|visual\|both` | `security` | Select HTTP/TLS, browser capture, or both passes |
-| `--concurrency INTEGER` | `20` | Target workers and global concurrent connection admissions, minimum 1 |
+| `--concurrency INTEGER` | `40` | Target workers and global concurrent connection admissions, minimum 1 |
 | `--format FORMAT`, `-f FORMAT` | `terminal` | Repeatable `terminal`, `json`, `sarif`, `html`, or `all` |
-| `--output-dir PATH` | `scan-output` | UUID-named local report files |
+| `--output-dir PATH` | `scan-output` | UUID-named local report files; given without `--format`, every format is written |
 | `--fail-on LEVEL` | `high` | `info`, `low`, `medium`, `high`, `critical`, or `none` |
 | `--store-db` | off | Store summaries and full JSON archive in MariaDB |
 | `--push-to-secman` | off | Upload atomic mode-specific snapshots through REST v1 |
+| `--pqc-only` | off | Run only the post-quantum TLS readiness probe; see below |
+| `--summary` | off | Print aggregate counts instead of per-target results and progress lines |
+
+Every run also writes `<run-id>.csv` to the output directory, whatever `--format` says: one
+line per finding (newlines inside a value are collapsed to spaces, and values starting with
+`=`, `+`, `-` or `@` are prefixed with `'` so spreadsheets do not evaluate them).
 
 `--format json` writes a JSON file; stdout prints its path, not its contents. Progress
 and warnings go to stderr. JSON schema is `1.3`, SARIF is `2.1.0`. Local reports include
 the coverage manifest/hash, evidence references, check outcomes, analysis provenance,
 script metadata and declared/observed API inventory. Read files for machine processing.
 
+A target whose final redirect lands on another host (for example `www.a.de` →
+`login.b.de`) keeps its TLS check on the configured host. After all listed targets
+finish, each such redirect host is scanned once as an extra target at its root URL, no
+matter how many targets redirected to it, and only if it is not already listed. Extra
+targets are not expanded further. Runs with `--targets-from-secman` or
+`--push-to-secman` skip this, because redirect hosts have no SecMan subject.
+
 ```bash
 secman-web-check scan https://example.com --format all --fail-on none
 secman-web-check scan --targets-file examples/targets.txt --strict --format json
+```
+
+### Post-quantum readiness only and summary output
+
+`--pqc-only` replaces the security scan with the post-quantum TLS key-exchange probe
+described in [CHECKS.md](CHECKS.md#post-quantum-readiness). No HTTP request, no
+`security.txt` fetch and no SSLyze inventory is made: per target, DNS is resolved and
+revalidated under the normal address policy and at most four TLS ClientHellos are sent
+to the pinned IP. Only `WEB-TLS-PQC-KEX-MISSING` and `WEB-TLS-PQC-KEX-NOT-PREFERRED` are
+evaluated. The run profile is `pqc-only`, and the certificate key/signature inventory
+stays empty because it comes from the full TLS scan. Plain-HTTP targets fail with
+`Post-quantum TLS readiness requires an HTTPS target`; an inconclusive probe marks the
+target partial (exit 2). Redirect destinations are not followed.
+
+Every target in a PQC-only run is marked incomplete, so it can never resolve other
+findings by absence. For the same reason `--pqc-only` cannot be combined with
+scanner-based `--push-to-secman` (use `--push-to-secman --secman-direct`, which sends it to
+its own `pqc` system scanner), `--scan-mode visual|both`, or any other scan opt-in (`--active`,
+`--tls-vulnerabilities`, `--crawl`, `--dirbuster`, `--external-scanner`,
+`--javascript-inventory`, browser checks, `--ai-agent`, `--llm-review`, `--advisory-db`,
+`--api-spec`, `--allowed-origin`). Local reports and `--store-db` work as usual.
+
+`--summary` works with any scan. It replaces the per-target terminal report and the
+per-target stderr progress lines with one aggregate block: target counts by status,
+finding counts by severity, a post-quantum readiness table (Ready / Partial / Not ready /
+Inconclusive / Not checked) when any target was probed, and one row per rule with the
+number of affected targets. The live progress bar still shows on interactive terminals.
+The CSV export and any requested `--format` files are still written, and exit codes are
+unchanged.
+
+```bash
+secman-web-check scan --targets-file hosts.txt --pqc-only --summary --fail-on none
 ```
 
 Replace example targets with authorized systems. A default security scan makes bounded
@@ -77,6 +142,7 @@ It is not passive network observation. TLS vulnerability probes need a separate 
 | `--javascript-inventory` | off | Fetch referenced script assets; retain sanitized URL, checksum, bytes/status/truncation |
 | `--crawl` | off | Bounded public GET discovery from HTML, form actions, robots and sitemaps |
 | `--browser-discovery` | off | Execute page JS in isolated Chromium; follow rendered anchors and inventory observed fetch/XHR |
+| `--browser-redirects` | off | Observe one starting page in isolated Chromium without crawling or screenshots; at most four target workers |
 | `--allowed-origin URL` | none | Repeatable extra crawl/browser/script origin; no path or query |
 | `--max-pages INTEGER` | `50` | At least 1; maximum HTML/browser discovery pages |
 | `--max-depth INTEGER` | `2` | At least 0; link depth |
@@ -116,15 +182,17 @@ provider calls and external proxy connections. Defaults can be overridden in TOM
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
-| `--requests-per-second NUMBER` | `1` | Maximum admission rate per origin |
-| `--global-requests-per-second NUMBER` | `20` | Maximum admission rate across origins |
+| `--requests-per-second NUMBER` | `1` | Maximum HTTP/provider/external admission rate per origin |
+| `--tls-connections-per-second NUMBER` | `10` | Maximum TLS handshake rate per origin (SSLyze needs ~540 per HTTPS host) |
+| `--global-requests-per-second NUMBER` | `400` | Maximum admission rate across origins |
 | `--per-origin-concurrency INTEGER` | `1` | Concurrent admitted connections per origin |
-| `--max-operations INTEGER` | `10000` | Run-wide admission ceiling |
+| `--max-operations INTEGER` | `500000` | Run-wide admission ceiling |
 | `--max-provider-calls INTEGER` | `50` | Shared call ceiling across all AI features |
 
 HTTP redirects consume individual admissions. SSLyze obtains admission for each TCP
-connection, which also revalidates DNS; its TLS messages within one connection are not
-separate HTTP requests. Provider calls consume one admission/call. External HTTPS uses
+connection, which also revalidates DNS: any denied answer refuses the connection, and the
+pinned address must itself pass the address policy. CDN answer rotation between handshakes
+is tolerated. Its TLS messages within one connection are not separate HTTP requests. Provider calls consume one admission/call. External HTTPS uses
 bounded CONNECT tunnels plus the pinned tool's native pacing; encrypted requests within
 one tunnel cannot be counted individually by the proxy. Budgets are admission/connection
 bounds, not a claim to count every protocol message. Native output/tunnel byte and time
@@ -256,7 +324,15 @@ Exactly one target source is required. Security extensions require `security` or
 or visual mode. `--ai-agent` requires effective active configuration. A prompt path alone
 does not enable review, and visual options alone do not select visual mode.
 
-SecMan requires HTTPS `SECMAN_URL`, a token or username/password, and applicable IDs:
+Direct import: `--secman-direct` (env `SECMAN_DIRECT=1|true`, needs `--push-to-secman`)
+posts each target to `POST /api/integrations/v1/direct-runs` with no scanner IDs; it
+conflicts with `--targets-from-secman`. Runs are sent per mode (`security`,
+`security-extended`, `visual`, or `pqc` with `--pqc-only`), never merged. Caller needs
+`ADMIN` or `VULN`; only `ADMIN` auto-creates unknown assets. `delivery upload --report FILE
+--direct --mode security|security-extended|visual|pqc [--defer]` uploads a saved report
+(never resolving). Details: [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
+
+Scanner-based SecMan upload requires HTTPS `SECMAN_URL`, a token or username/password, and applicable IDs:
 `SECMAN_SECURITY_SCANNER_ID` for baseline, `SECMAN_EXTENDED_SCANNER_ID` for any selected
 extended security/JS/review/browser/TLS-vulnerability capability, and
 `SECMAN_VISUAL_SCANNER_ID` for visual mode. Single baseline or visual runs can fall back
@@ -296,9 +372,18 @@ output records corpus/evaluator revisions, TP/FP/FN/TN and class precision/recal
 false positive or missed fixture exits 1. Results characterize this synthetic corpus,
 not real-world coverage. See [EVALUATION.md](EVALUATION.md).
 
-`scan-single.sh TARGET [-- OPTIONS...]` and `scan-list.sh FILE [-- OPTIONS...]` invoke
-scans from the repository directory. Use absolute paths for outside files. The Proton
+`scan-single.sh [SECMAN_OPTIONS...] TARGET [-- OPTIONS...]` and
+`scan-list.sh [--pqc-only] [--summary] [SECMAN_OPTIONS...] FILE [-- OPTIONS...]` invoke scans from the
+repository directory. `scan-list.sh` forwards `--pqc-only` and `--summary` (also
+accepted as `-pqc-only` and `-summary`) to `scan`; place them before `--`. Use absolute paths for outside files. The Proton
 wrapper accepts `--env-file`, resolves `pass://` references, and always adds upload.
+Both scripts can save results to SecMan: `--push-to-secman`, `--defer-secman`,
+`--secman-url`, `--secman-*-scanner-id`, `--secman-username`, `--secman-token-file`,
+`--secman-password-file`, `--env-file FILE` (Proton Pass) or `--secret-id ID [--region R]`
+(AWS Secrets Manager). `--help` on either script and `scan --help` show examples; see
+[SECMAN.md](SECMAN.md#saving-results-to-secman-from-the-wrapper-scripts).
+`scan-list-proton-pass.sh` and `scan-list-aws-secrets.sh` are start scripts for `scan-list.sh` with
+the credential source preselected (see the same section).
 The AWS wrapper accepts `--secret-id`, optional `--region`, and scan arguments after `--`;
 its allowlist includes all three AI credential families. Secret values are environment-only.
 Use the direct CLI for local-only work. `install-db.sh` mutates schema; `verify.sh` runs

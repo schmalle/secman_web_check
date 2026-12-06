@@ -15,10 +15,19 @@ import httpx
 import truststore
 
 from .integration_outbox import DeliveryError
-from .models import DetectedComponent, ExposureObservation, Finding, TargetResult
+from .models import (
+    DetectedComponent,
+    ExposureObservation,
+    Finding,
+    PqcObservation,
+    TargetResult,
+    public_url,
+)
 from .targets import NormalizedTarget, TargetError, normalize_target
 
 _TIMEOUT_SECONDS = 30.0
+DIRECT_MODES = ("security", "security-extended", "visual", "pqc")
+_PQC_MODES = frozenset({"security", "security-extended", "pqc"})
 
 
 def _system_ca_context() -> ssl.SSLContext:
@@ -147,7 +156,9 @@ def _exposure_body(exposure: ExposureObservation) -> dict[str, Any]:
     return {
         "configuredUrl": exposure.configured_url,
         "effectiveUrl": exposure.effective_url,
-        "reachability": "REACHABLE" if exposure.reachability.value == "AUTHENTICATED" else exposure.reachability.value,
+        "reachability": "REACHABLE"
+        if exposure.reachability.value == "AUTHENTICATED"
+        else exposure.reachability.value,
         "httpStatus": exposure.http_status,
         "redirectCount": exposure.redirect_count,
         "vantagePoint": exposure.vantage_point,
@@ -179,16 +190,46 @@ def targets_from_subjects(subjects: Iterable[IntegrationSubject]) -> tuple[Norma
     return tuple(targets)
 
 
-def build_run_body(
-    scanner_id: int,
-    subject: IntegrationSubject,
-    result: TargetResult,
-    *,
-    metadata: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Build a deterministic terminal snapshot using SecMan's version-1 schema."""
-    if subject.scanner_id != scanner_id:
-        raise SecmanIntegrationError("integration subject belongs to a different scanner")
+def _inventory_body(result: TargetResult) -> dict[str, Any] | None:
+    if result.exposure is None and not result.components:
+        return None
+    if len(result.components) > 500:
+        raise SecmanIntegrationError("integration run exceeds the 500-component limit")
+    return {
+        "completeCoverage": result.inventory_complete,
+        "exposure": None if result.exposure is None else _exposure_body(result.exposure),
+        "components": [
+            _component_body(component)
+            for component in sorted(result.components, key=lambda item: item.component_key)
+        ],
+    }
+
+
+def pqc_endpoint(target_url: str) -> str:
+    """Canonical TLS endpoint ``https://host:port/`` for a target URL (default port 443)."""
+    parts = urlsplit(target_url)
+    host = parts.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    return f"https://{authority}:{parts.port or 443}/"
+
+
+def _pqc_body(pqc: PqcObservation, target_url: str) -> dict[str, Any]:
+    return {
+        "endpoint": pqc_endpoint(target_url),
+        "status": pqc.status.value,
+        "ip": pqc.ip,
+        "tls13": pqc.tls13,
+        "pqGroup": pqc.pq_group,
+        "preferredGroup": pqc.preferred_group,
+        "draftKyber": pqc.draft_kyber,
+        "reason": pqc.reason,
+        "certificateKey": pqc.certificate_key,
+        "certificateSignature": pqc.certificate_signature,
+        "certificateQuantumVulnerable": pqc.certificate_quantum_vulnerable,
+    }
+
+
+def _findings_body(result: TargetResult) -> list[dict[str, Any]]:
     findings = (
         []
         if result.status.value == "FAILED"
@@ -200,6 +241,60 @@ def build_run_body(
     external_ids = [finding["externalId"] for finding in findings]
     if len(external_ids) != len(set(external_ids)):
         raise SecmanIntegrationError("integration run contains duplicate finding identities")
+    return findings
+
+
+def build_direct_run_body(
+    mode: str,
+    result: TargetResult,
+    *,
+    aws_account_number: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    complete_coverage: bool | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic ``POST /direct-runs`` body (no scanner or subject IDs).
+
+    ``complete_coverage`` overrides the default: ``result.complete`` (and, for mode ``pqc``,
+    additionally a SUCCESS status, since that snapshot covers only the two PQC rules).
+    """
+    if mode not in DIRECT_MODES:
+        raise SecmanIntegrationError(f"unsupported direct mode: {mode}")
+    if complete_coverage is None:
+        complete_coverage = result.complete and (mode != "pqc" or result.status.value == "SUCCESS")
+    inventory = _inventory_body(result) if mode in {"security", "security-extended"} else None
+    body: dict[str, Any] = {
+        "mode": mode,
+        "targetUrl": public_url(result.target.url),
+        "awsAccountNumber": aws_account_number or result.target.aws_account_number,
+        "status": result.status.value,
+        "completeCoverage": complete_coverage,
+        "startedAt": _timestamp(result.started_at),
+        "completedAt": _timestamp(result.completed_at),
+        "metadataJson": json.dumps(metadata or {}, sort_keys=True, separators=(",", ":")),
+        "findings": _findings_body(result),
+        "inventory": inventory,
+        "pqc": (
+            _pqc_body(result.pqc, result.target.url)
+            if result.pqc is not None and mode in _PQC_MODES
+            else None
+        ),
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    body["runKey"] = "secman-web-check-direct-v1:" + hashlib.sha256(canonical.encode()).hexdigest()
+    return body
+
+
+def build_run_body(
+    scanner_id: int,
+    subject: IntegrationSubject,
+    result: TargetResult,
+    *,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic terminal snapshot using SecMan's version-1 schema."""
+    if subject.scanner_id != scanner_id:
+        raise SecmanIntegrationError("integration subject belongs to a different scanner")
+    findings = _findings_body(result)
     body: dict[str, Any] = {
         "scannerId": scanner_id,
         "subjectId": subject.id,
@@ -210,17 +305,11 @@ def build_run_body(
         "metadataJson": json.dumps(metadata or {}, sort_keys=True, separators=(",", ":")),
         "findings": findings,
     }
-    if result.exposure is not None or result.components:
-        if len(result.components) > 500:
-            raise SecmanIntegrationError("integration run exceeds the 500-component limit")
-        body["inventory"] = {
-            "completeCoverage": result.inventory_complete,
-            "exposure": None if result.exposure is None else _exposure_body(result.exposure),
-            "components": [
-                _component_body(component)
-                for component in sorted(result.components, key=lambda item: item.component_key)
-            ],
-        }
+    inventory = _inventory_body(result)
+    if inventory is not None:
+        body["inventory"] = inventory
+    if result.pqc is not None:
+        body["pqc"] = _pqc_body(result.pqc, result.target.url)
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     body["runKey"] = "secman-web-check-v1:" + hashlib.sha256(canonical.encode()).hexdigest()
     return body
@@ -287,7 +376,9 @@ class IntegrationClient:
                     params={"page": page, "size": size},
                 )
             except httpx.HTTPError as error:
-                raise SecmanIntegrationError("SecMan subject discovery request failed", True) from error
+                raise SecmanIntegrationError(
+                    "SecMan subject discovery request failed", True
+                ) from error
             if response.status_code != 200:
                 raise SecmanIntegrationError(
                     f"SecMan subject discovery failed with HTTP {response.status_code}"
@@ -305,19 +396,32 @@ class IntegrationClient:
                 return subjects
 
     def submit_run(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self._submit("/api/integrations/v1/runs", body, "run submission")
+
+    def submit_direct_run(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """POST a scanner-less snapshot; the ack carries runId, assetId and assetCreated."""
+        ack = self._submit("/api/integrations/v1/direct-runs", body, "direct run submission")
+        if not isinstance(ack.get("runId"), int) or not isinstance(ack.get("assetId"), int):
+            raise SecmanIntegrationError("SecMan direct run submission returned an invalid ack")
+        return ack
+
+    def _submit(self, path: str, body: Mapping[str, Any], label: str) -> dict[str, Any]:
         try:
-            response = self._client.post("/api/integrations/v1/runs", json=dict(body))
+            response = self._client.post(path, json=dict(body))
         except httpx.HTTPError as error:
-            raise SecmanIntegrationError("SecMan run submission request failed", True) from error
+            raise SecmanIntegrationError(f"SecMan {label} request failed", True) from error
         if response.status_code not in {200, 201}:
             raise SecmanIntegrationError(
-                f"http_{response.status_code}", response.status_code in {408, 429} or response.status_code >= 500,
-                float(response.headers.get("Retry-After", "0")) if response.headers.get("Retry-After", "0").isdigit() else 0
+                f"http_{response.status_code}",
+                response.status_code in {408, 429} or response.status_code >= 500,
+                float(response.headers.get("Retry-After", "0"))
+                if response.headers.get("Retry-After", "0").isdigit()
+                else 0,
             )
         try:
             payload = response.json()
         except ValueError as error:
-            raise SecmanIntegrationError("SecMan run submission returned invalid JSON", True) from error
+            raise SecmanIntegrationError(f"SecMan {label} returned invalid JSON", True) from error
         if not isinstance(payload, dict):
-            raise SecmanIntegrationError("SecMan run submission returned an invalid response")
+            raise SecmanIntegrationError(f"SecMan {label} returned an invalid response")
         return payload
