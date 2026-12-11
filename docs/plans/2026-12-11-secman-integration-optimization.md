@@ -1,7 +1,7 @@
 # SecMan integration optimization plan (secman_web_check side)
 
 *Evaluated 2026-12-11 at `d31de37`. Coordinating plan and full findings:
-SecMan `docs/plans/scanner-integration-optimization-plan.md`. The source checker's side:
+SecMan `docs/SCANNER_INTEGRATION_OPTIMIZATION_PLAN.md`. The source checker's side:
 `secman_source` `docs/secman-integration-optimization-plan.md`.
 Status: plan only, no code changed.*
 
