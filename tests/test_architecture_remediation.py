@@ -336,7 +336,10 @@ def test_secman_resolution_requires_approved_exact_profile_and_executed_nonquery
         def __exit__(self, *_args):
             pass
 
-        def list_subjects(self, scanner_id):
+        def capabilities(self):
+            return None
+
+        def list_subjects(self, scanner_id, **_options):
             return [IntegrationSubject(1, scanner_id, 2, "example.com", "https://example.com/")]
 
         def submit_run(self, body):

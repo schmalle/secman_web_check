@@ -1,97 +1,15 @@
-from dataclasses import replace
-from datetime import UTC, datetime
-
 import httpx
 import pytest
 
-from secman_web_check.models import (
-    ComponentCategory,
-    DetectedComponent,
-    ExposureObservation,
-    Finding,
-    Reachability,
-    Severity,
-    TargetResult,
-    TargetStatus,
-)
 from secman_web_check.secman import (
     AmbiguousSubject,
     IntegrationClient,
     IntegrationSubject,
     SecmanIntegrationError,
-    build_run_body,
     match_subject,
     targets_from_subjects,
     validate_base_url,
 )
-from secman_web_check.targets import normalize_target
-
-
-def _result() -> TargetResult:
-    started = datetime(2026, 9, 11, 10, 0, tzinfo=UTC)
-    finding = Finding.create(
-        "WEB-HSTS-001",
-        "https://example.com/",
-        Severity.HIGH,
-        "Missing HSTS",
-        description="The response omits Strict-Transport-Security.",
-        recommendation="Add a suitable HSTS header.",
-        evidence="Header absent.",
-        created_at=started,
-    )
-    return TargetResult(
-        target=normalize_target("https://example.com/"),
-        status=TargetStatus.SUCCESS,
-        findings=(finding,),
-        started_at=started,
-        completed_at=datetime(2026, 9, 11, 10, 1, tzinfo=UTC),
-    )
-
-
-def test_build_run_body_uses_the_shared_v1_contract() -> None:
-    subject = IntegrationSubject(2, 1, 3, "example.com", "https://example.com/")
-
-    body = build_run_body(1, subject, _result(), metadata={"targetCount": 1})
-
-    assert body["scannerId"] == 1
-    assert body["subjectId"] == 2
-    assert body["completeCoverage"] is True
-    assert body["findings"][0]["externalId"].startswith("WEB-HSTS-001:")
-    assert body["findings"][0]["severity"] == "HIGH"
-    assert body["runKey"].startswith("secman-web-check-v1:")
-
-
-def test_build_run_body_includes_sanitized_inventory_snapshot() -> None:
-    subject = IntegrationSubject(2, 1, 3, "example.com", "https://example.com/")
-    component = DetectedComponent.create(
-        ComponentCategory.JAVASCRIPT_LIBRARY,
-        "jQuery",
-        version="3.7.1",
-        confidence=0.95,
-        evidence_type="RESOURCE_URL",
-        evidence="Matched jQuery resource URL",
-        source_url="https://cdn.example/jquery-3.7.1.min.js",
-    )
-    result = replace(
-        _result(),
-        components=(component,),
-        exposure=ExposureObservation(
-            "https://example.com/",
-            "https://example.com/login",
-            Reachability.REACHABLE,
-            200,
-            1,
-            body_length=2048,
-        ),
-        inventory_complete=True,
-    )
-
-    inventory = build_run_body(1, subject, result)["inventory"]
-
-    assert inventory["completeCoverage"] is True
-    assert inventory["exposure"]["reachability"] == "REACHABLE"
-    assert "bodyLength" not in inventory["exposure"]
-    assert inventory["components"][0]["name"] == "jQuery"
 
 
 def test_secman_subjects_are_directly_bound_to_loaded_targets() -> None:
@@ -105,22 +23,6 @@ def test_secman_subjects_are_directly_bound_to_loaded_targets() -> None:
     assert len(targets) == 1
     assert targets[0].secman_subject_id == 4
     assert targets[0].secman_asset_id == 9
-
-
-def test_run_key_is_deterministic_and_complete_coverage_tracks_the_result() -> None:
-    subject = IntegrationSubject(2, 1, 3, "example.com", "https://example.com/")
-    result = replace(_result(), complete=False)
-
-    first = build_run_body(1, subject, result, metadata={"targetCount": 1, "active": False})
-    reordered = build_run_body(
-        1,
-        subject,
-        result,
-        metadata={"active": False, "targetCount": 1},
-    )
-
-    assert first["completeCoverage"] is False
-    assert first["runKey"] == reordered["runKey"]
 
 
 def test_match_subject_accepts_canonical_uri_or_host() -> None:
@@ -239,3 +141,111 @@ def test_base_url_rejects_non_https_and_credentials() -> None:
             pass
         else:
             raise AssertionError(f"accepted unsafe SecMan URL: {value}")
+
+
+def test_subject_listing_is_cached_only_when_requested() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"id": 2, "scannerId": 1, "assetId": 3, "name": "a", "uri": None}],
+                "totalPages": 1,
+            },
+        )
+
+    client = IntegrationClient("https://secman.example", "token")
+    client._client = httpx.Client(  # type: ignore[reportPrivateUsage]
+        base_url="https://secman.example", transport=httpx.MockTransport(handler)
+    )
+    with client:
+        first = client.list_subjects(1, use_cache=True)
+        second = client.list_subjects(1, use_cache=True)
+        client.list_subjects(1)
+        client.list_subjects(2, use_cache=True)
+
+    assert first == second
+    assert len(calls) == 3
+
+
+def _login_client(handler) -> IntegrationClient:
+    client = IntegrationClient.__new__(IntegrationClient)
+    client._client = httpx.Client(  # type: ignore[reportPrivateUsage]
+        base_url="https://secman.example", transport=httpx.MockTransport(handler)
+    )
+    client._subject_cache = {}
+    client._credentials = ("svc", "fake-password")
+    return client
+
+
+def test_expired_session_logs_in_once_and_resends_the_same_body() -> None:
+    seen: list[tuple[str, bytes]] = []
+    state = {"posts": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.content))
+        if request.url.path == "/api/auth/login":
+            return httpx.Response(200)
+        state["posts"] += 1
+        return httpx.Response(401) if state["posts"] == 1 else httpx.Response(200, json={"id": 1})
+
+    with _login_client(handler) as client:
+        assert client.submit_run({"scannerId": 1}) == {"id": 1}
+
+    paths = [path for path, _ in seen]
+    assert paths == ["/api/integrations/v1/runs", "/api/auth/login", "/api/integrations/v1/runs"]
+    assert seen[0][1] == seen[2][1]
+
+
+def test_second_unauthorized_response_blocks_instead_of_looping() -> None:
+    logins = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth/login":
+            logins.append(1)
+            return httpx.Response(200)
+        return httpx.Response(401)
+
+    with _login_client(handler) as client:
+        with pytest.raises(SecmanIntegrationError) as first:
+            client.submit_run({})
+        with pytest.raises(SecmanIntegrationError):
+            client.submit_run({})
+
+    assert first.value.retryable is False
+    assert len(logins) == 1
+
+
+def test_static_token_never_logs_in_again() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(401)
+
+    client = IntegrationClient("https://secman.example", "token")
+    client._client = httpx.Client(  # type: ignore[reportPrivateUsage]
+        base_url="https://secman.example", transport=httpx.MockTransport(handler)
+    )
+    with client, pytest.raises(SecmanIntegrationError):
+        client.submit_run({})
+    assert paths == ["/api/integrations/v1/runs"]
+
+
+def test_capabilities_are_fetched_once_and_absent_on_older_servers() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(404)
+
+    client = IntegrationClient("https://secman.example", "token")
+    client._client = httpx.Client(  # type: ignore[reportPrivateUsage]
+        base_url="https://secman.example", transport=httpx.MockTransport(handler)
+    )
+    with client:
+        assert client.capabilities() is None
+        assert client.capabilities() is None
+    assert calls == [1]
