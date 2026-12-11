@@ -71,7 +71,8 @@ Acceptance: renaming a finding field in `delivery.py` fails a test; no function 
 - **2.3** Parity test against SecMan's `docs/contracts/delivery-queue-v1.md`. The direct
   record extensions (`kind`, mode/URL blocking key, `runId` acknowledgement) are
   documented there as the web-specific part.
-- **2.4** Re-authenticate once on 401 when username/password are configured (also in
+- **2.4** Re-authenticate at most once per sender run on 401 when username/password are
+  configured, resending the same persisted body and run key (also in
   `scripts/lib/secman-upload.sh` flows, which only export variables); a static token
   keeps blocking. Fake credentials in tests; cover both `--env-file` (Proton Pass) and
   `--secret-id` (AWS Secrets Manager) wrappers in `test_proton_pass_script.py` style.
