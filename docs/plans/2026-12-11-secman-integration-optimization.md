@@ -3,7 +3,7 @@
 *Evaluated 2026-12-11 at `d31de37`. Coordinating plan and full findings:
 SecMan `docs/SCANNER_INTEGRATION_OPTIMIZATION_PLAN.md`. The source checker's side:
 `secman_source` `docs/secman-integration-optimization-plan.md`.
-Status: plan only, no code changed.*
+Status: Phases 0-2 implemented on 2026-12-11; Phase 3 awaits decisions.*
 
 ## Evaluation
 
@@ -95,3 +95,13 @@ Acceptance: renaming a finding field in `delivery.py` fails a test; no function 
 `.venv/bin/python -m pytest`, `ruff`, then SecMan's
 `scripts/check-integration-contract.sh --run`. Security boundaries from `CLAUDE.md` stay
 unchanged: passive defaults, DNS/redirect revalidation, pinned IPs, no raw response bodies.
+
+## Implementation status
+
+Done: 0.3a/0.3b (conformance tests on the production path, unused builders removed, the
+visual test ported), 1.4a (subject cache per client), 2.2 (capability check before send),
+2.4 (one re-login per client), 2.6 (`scannerVersion` from package metadata). 1.4b is
+limited to the cache because the server-side subject filters were cut (see SecMan's
+coordinating plan, section 6). 2.3 (queue spec parity test) is deferred. The `unsupported
+mode` and `exceeds_server_limit` checks run in `delivery.prepare`, so they apply to queued
+records at send time.
