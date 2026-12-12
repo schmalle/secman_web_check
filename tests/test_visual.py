@@ -231,8 +231,9 @@ def test_visual_provider_gets_only_redacted_crop_and_origin(monkeypatch, tmp_pat
 
 def test_screenshot_only_scan_cannot_resolve_prior_visual_findings(monkeypatch, tmp_path) -> None:
     from secman_web_check.config import ScannerConfig
+    from secman_web_check.delivery import templates
     from secman_web_check.models import TargetStatus
-    from secman_web_check.secman import IntegrationSubject, build_run_body
+    from secman_web_check.reports.json_report import run_document
 
     class Capturer:
         def __init__(self, *_args):
@@ -251,11 +252,7 @@ def test_screenshot_only_scan_cannot_resolve_prior_visual_findings(monkeypatch, 
     target = normalize_target("https://example.com/")
 
     result = _unit_scan_visual((target,), ScannerConfig(), VisualOptions(tmp_path, analyze=False))
-    snapshot = build_run_body(
-        7,
-        IntegrationSubject(9, 7, 4, "example.com", target.url),
-        result.targets[0],
-    )
+    snapshot = templates(run_document(result), 7, "visual")[0]["body"]
 
     assert result.targets[0].status is TargetStatus.SUCCESS
     assert not result.targets[0].complete

@@ -393,7 +393,10 @@ def test_secman_loaded_target_uses_same_asset_binding_for_other_scanner(monkeypa
         def __exit__(self, *_args):
             return None
 
-        def list_subjects(self, scanner_id):
+        def capabilities(self):
+            return None
+
+        def list_subjects(self, scanner_id, **_options):
             assert scanner_id == 42
             return [IntegrationSubject(40, 42, 9, "example.com", "https://example.com/")]
 
@@ -674,6 +677,9 @@ def test_direct_csv_account_number_reaches_the_request_body(monkeypatch, tmp_pat
         def __exit__(self, *_a):
             return None
 
+        def capabilities(self):
+            return None
+
         def submit_direct_run(self, body):
             sent.append(body)
             return {"runId": 1, "assetId": 2, "assetCreated": False}
@@ -718,6 +724,9 @@ def test_delivery_upload_direct_enqueues_and_retry_posts_to_direct_runs(monkeypa
             return self
 
         def __exit__(self, *_a):
+            return None
+
+        def capabilities(self):
             return None
 
         def submit_direct_run(self, body):
