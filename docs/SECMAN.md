@@ -355,3 +355,25 @@ For an irrecoverable blocked request (for example a late snapshot rejected with
 request and error locally but allows later deliveries to proceed. Quarantine
 only after deciding that this request should never be retried; it is not an
 acknowledgement that SecMan accepted it.
+
+## Efficiency and session handling
+
+- One delivery run lists each scanner's subjects once and reuses that listing for every
+  queued target of the same scanner, so a long target list no longer repeats the paged
+  `GET /scanners/{id}/subjects` request per target.
+- If SecMan offers `GET /api/integrations/v1/capabilities`, the client reads it once per
+  delivery run and blocks a request that exceeds the advertised finding or component
+  limit, or uses an unsupported direct mode (`exceeds_server_limit`, `unsupported_mode`),
+  before sending it. Older servers without the endpoint are unaffected.
+- With `SECMAN_USERNAME` / `SECMAN_PASSWORD`, an expired session (HTTP 401) is renewed by
+  one new login per delivery run and the same persisted body, with the same run key, is
+  sent again. A second 401 blocks the record. A static `SECMAN_TOKEN` is never renewed.
+  Credentials stay in memory only, never in the queue, logs or error codes. This works
+  the same for `--env-file` (Proton Pass) and `--secret-id` (AWS Secrets Manager) setups,
+  which only resolve the variables.
+- `scannerVersion` in the run metadata is the installed package version. A new release
+  therefore changes the run key of otherwise identical content; replay applies within one
+  version.
+- Contract conformance tests (`tests/test_contract_conformance.py`) check the bodies built
+  by `delivery.templates` / `delivery.direct_templates` against SecMan's shared
+  fixtures; the former duplicate builders in `secman.py` were removed.

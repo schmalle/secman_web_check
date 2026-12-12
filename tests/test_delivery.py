@@ -201,3 +201,59 @@ def test_direct_records_retry_with_isolated_blocking_and_ack_validation(tmp_path
     )
     assert all(row["state"] != "delivered" or row["error"] is None for row in bad)
     queue.close()
+
+
+def test_prepare_lists_each_scanner_once_through_the_client_cache():
+    from unittest.mock import Mock
+
+    from secman_web_check.delivery import prepare
+    from secman_web_check.secman import IntegrationSubject
+
+    client = Mock()
+    client.capabilities.return_value = None
+    client.list_subjects.return_value = [
+        IntegrationSubject(2, 1, 3, "example.com", "https://example.com/")
+    ]
+    item = {"scannerId": 1, "url": "https://example.com/", "body": {"findings": []}}
+    prepare(client, item)
+    assert client.list_subjects.call_args.kwargs == {"use_cache": True}
+
+
+def test_prepare_refuses_bodies_the_server_advertises_it_would_reject():
+    from unittest.mock import Mock
+
+    import pytest
+
+    from secman_web_check.delivery import prepare
+    from secman_web_check.integration_outbox import DeliveryError
+
+    client = Mock()
+    client.capabilities.return_value = {
+        "directModes": ["security"],
+        "maxFindingsPerRun": 1,
+        "maxComponentsPerRun": 1,
+    }
+    direct = {"kind": "direct", "body": {"targetUrl": "https://x/", "mode": "pqc", "findings": []}}
+    with pytest.raises(DeliveryError, match="unsupported_mode"):
+        prepare(client, direct)
+    many = {
+        "kind": "direct",
+        "body": {"targetUrl": "https://x/", "mode": "security", "findings": [{}, {}]},
+    }
+    with pytest.raises(DeliveryError, match="exceeds_server_limit"):
+        prepare(client, many)
+    fine = {
+        "kind": "direct",
+        "body": {"targetUrl": "https://x/", "mode": "security", "findings": [{}]},
+    }
+    assert prepare(client, fine)["mode"] == "security"
+
+
+def test_scanner_version_comes_from_package_metadata():
+    import importlib.metadata
+    import json
+
+    body = templates(run_document(_pqc_run("security:passive")), 1, "security")[0]["body"]
+    assert json.loads(body["metadataJson"])["scannerVersion"] == importlib.metadata.version(
+        "secman-web-check"
+    )

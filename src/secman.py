@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import ssl
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -15,19 +13,10 @@ import httpx
 import truststore
 
 from .integration_outbox import DeliveryError
-from .models import (
-    DetectedComponent,
-    ExposureObservation,
-    Finding,
-    PqcObservation,
-    TargetResult,
-    public_url,
-)
 from .targets import NormalizedTarget, TargetError, normalize_target
 
 _TIMEOUT_SECONDS = 30.0
 DIRECT_MODES = ("security", "security-extended", "visual", "pqc")
-_PQC_MODES = frozenset({"security", "security-extended", "pqc"})
 
 
 def _system_ca_context() -> ssl.SSLContext:
@@ -117,54 +106,6 @@ def _timestamp(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _finding_body(finding: Finding) -> dict[str, Any]:
-    return {
-        "externalId": finding.external_id,
-        "legacyIds": [],
-        "severity": finding.severity.value,
-        "title": finding.title,
-        "description": finding.description or None,
-        "recommendation": finding.recommendation or None,
-        "evidence": finding.evidence or None,
-        "filePath": None,
-        "lineRange": None,
-        "url": finding.url,
-        "confidence": finding.confidence,
-        "engine": finding.engine,
-        "model": finding.model,
-        "commitSha": None,
-        "issueUrl": None,
-        "fixPrUrl": None,
-        "attachments": [],
-    }
-
-
-def _component_body(component: DetectedComponent) -> dict[str, Any]:
-    return {
-        "componentKey": component.component_key,
-        "category": component.category.value,
-        "name": component.name,
-        "version": component.version,
-        "confidence": component.confidence,
-        "evidenceType": component.evidence_type,
-        "evidence": component.evidence,
-        "sourceUrl": component.source_url,
-    }
-
-
-def _exposure_body(exposure: ExposureObservation) -> dict[str, Any]:
-    return {
-        "configuredUrl": exposure.configured_url,
-        "effectiveUrl": exposure.effective_url,
-        "reachability": "REACHABLE"
-        if exposure.reachability.value == "AUTHENTICATED"
-        else exposure.reachability.value,
-        "httpStatus": exposure.http_status,
-        "redirectCount": exposure.redirect_count,
-        "vantagePoint": exposure.vantage_point,
-    }
-
-
 def targets_from_subjects(subjects: Iterable[IntegrationSubject]) -> tuple[NormalizedTarget, ...]:
     """Convert explicitly bound SecMan subjects into scan targets without guessing URLs."""
     targets: list[NormalizedTarget] = []
@@ -190,21 +131,6 @@ def targets_from_subjects(subjects: Iterable[IntegrationSubject]) -> tuple[Norma
     return tuple(targets)
 
 
-def _inventory_body(result: TargetResult) -> dict[str, Any] | None:
-    if result.exposure is None and not result.components:
-        return None
-    if len(result.components) > 500:
-        raise SecmanIntegrationError("integration run exceeds the 500-component limit")
-    return {
-        "completeCoverage": result.inventory_complete,
-        "exposure": None if result.exposure is None else _exposure_body(result.exposure),
-        "components": [
-            _component_body(component)
-            for component in sorted(result.components, key=lambda item: item.component_key)
-        ],
-    }
-
-
 def pqc_endpoint(target_url: str) -> str:
     """Canonical TLS endpoint ``https://host:port/`` for a target URL (default port 443)."""
     parts = urlsplit(target_url)
@@ -213,117 +139,26 @@ def pqc_endpoint(target_url: str) -> str:
     return f"https://{authority}:{parts.port or 443}/"
 
 
-def _pqc_body(pqc: PqcObservation, target_url: str) -> dict[str, Any]:
-    return {
-        "endpoint": pqc_endpoint(target_url),
-        "status": pqc.status.value,
-        "ip": pqc.ip,
-        "tls13": pqc.tls13,
-        "pqGroup": pqc.pq_group,
-        "preferredGroup": pqc.preferred_group,
-        "draftKyber": pqc.draft_kyber,
-        "reason": pqc.reason,
-        "certificateKey": pqc.certificate_key,
-        "certificateSignature": pqc.certificate_signature,
-        "certificateQuantumVulnerable": pqc.certificate_quantum_vulnerable,
-    }
-
-
-def _findings_body(result: TargetResult) -> list[dict[str, Any]]:
-    findings = (
-        []
-        if result.status.value == "FAILED"
-        else [_finding_body(finding) for finding in result.findings]
-    )
-    if len(findings) > 500:
-        raise SecmanIntegrationError("integration run exceeds the 500-finding limit")
-    findings.sort(key=lambda finding: str(finding["externalId"]))
-    external_ids = [finding["externalId"] for finding in findings]
-    if len(external_ids) != len(set(external_ids)):
-        raise SecmanIntegrationError("integration run contains duplicate finding identities")
-    return findings
-
-
-def build_direct_run_body(
-    mode: str,
-    result: TargetResult,
-    *,
-    aws_account_number: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
-    complete_coverage: bool | None = None,
-) -> dict[str, Any]:
-    """Build a deterministic ``POST /direct-runs`` body (no scanner or subject IDs).
-
-    ``complete_coverage`` overrides the default: ``result.complete`` (and, for mode ``pqc``,
-    additionally a SUCCESS status, since that snapshot covers only the two PQC rules).
-    """
-    if mode not in DIRECT_MODES:
-        raise SecmanIntegrationError(f"unsupported direct mode: {mode}")
-    if complete_coverage is None:
-        complete_coverage = result.complete and (mode != "pqc" or result.status.value == "SUCCESS")
-    inventory = _inventory_body(result) if mode in {"security", "security-extended"} else None
-    body: dict[str, Any] = {
-        "mode": mode,
-        "targetUrl": public_url(result.target.url),
-        "awsAccountNumber": aws_account_number or result.target.aws_account_number,
-        "status": result.status.value,
-        "completeCoverage": complete_coverage,
-        "startedAt": _timestamp(result.started_at),
-        "completedAt": _timestamp(result.completed_at),
-        "metadataJson": json.dumps(metadata or {}, sort_keys=True, separators=(",", ":")),
-        "findings": _findings_body(result),
-        "inventory": inventory,
-        "pqc": (
-            _pqc_body(result.pqc, result.target.url)
-            if result.pqc is not None and mode in _PQC_MODES
-            else None
-        ),
-    }
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    body["runKey"] = "secman-web-check-direct-v1:" + hashlib.sha256(canonical.encode()).hexdigest()
-    return body
-
-
-def build_run_body(
-    scanner_id: int,
-    subject: IntegrationSubject,
-    result: TargetResult,
-    *,
-    metadata: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Build a deterministic terminal snapshot using SecMan's version-1 schema."""
-    if subject.scanner_id != scanner_id:
-        raise SecmanIntegrationError("integration subject belongs to a different scanner")
-    findings = _findings_body(result)
-    body: dict[str, Any] = {
-        "scannerId": scanner_id,
-        "subjectId": subject.id,
-        "status": result.status.value,
-        "completeCoverage": result.complete,
-        "startedAt": _timestamp(result.started_at),
-        "completedAt": _timestamp(result.completed_at),
-        "metadataJson": json.dumps(metadata or {}, sort_keys=True, separators=(",", ":")),
-        "findings": findings,
-    }
-    inventory = _inventory_body(result)
-    if inventory is not None:
-        body["inventory"] = inventory
-    if result.pqc is not None:
-        body["pqc"] = _pqc_body(result.pqc, result.target.url)
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    body["runKey"] = "secman-web-check-v1:" + hashlib.sha256(canonical.encode()).hexdigest()
-    return body
-
-
 class IntegrationClient:
     """Authenticated client for subject discovery and atomic run submission."""
+
+    _credentials: tuple[str, str] | None = None
+    _relogin_used = False
+    _subject_cache: dict[int, list[IntegrationSubject]]
+    _capabilities: dict[str, Any] | None = None
+    _capabilities_loaded = False
 
     def __init__(self, base_url: str, token: str) -> None:
         if not token:
             raise SecmanIntegrationError("SecMan token must not be empty")
-        self._client = httpx.Client(
+        self._client = self._open(base_url, {"Authorization": f"Bearer {token}"})
+        self._subject_cache = {}
+
+    @staticmethod
+    def _open(base_url: str, headers: Mapping[str, str] | None = None) -> httpx.Client:
+        return httpx.Client(
             base_url=validate_base_url(base_url),
-            headers={"Authorization": f"Bearer {token}"},
+            headers=dict(headers or {}),
             verify=_system_ca_context(),
             timeout=_TIMEOUT_SECONDS,
             follow_redirects=False,
@@ -335,25 +170,26 @@ class IntegrationClient:
         if not username or not password:
             raise SecmanIntegrationError("SecMan credentials must not be empty")
         instance = cls.__new__(cls)
-        instance._client = httpx.Client(
-            base_url=validate_base_url(base_url),
-            verify=_system_ca_context(),
-            timeout=_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            trust_env=False,
-        )
+        instance._client = cls._open(base_url)
+        instance._subject_cache = {}
+        # Kept in memory only so one expired session can be renewed; never queued or logged.
+        instance._credentials = (username, password)
+        instance._authenticate()
+        return instance
+
+    def _authenticate(self) -> None:
+        assert self._credentials is not None
+        username, password = self._credentials
         try:
-            response = instance._client.post(
-                "/api/auth/login",
-                json={"username": username, "password": password},
+            response = self._client.post(
+                "/api/auth/login", json={"username": username, "password": password}
             )
         except httpx.HTTPError as error:
-            instance.close()
+            self.close()
             raise SecmanIntegrationError("SecMan login request failed", True) from error
         if response.status_code not in {200, 204}:
-            instance.close()
+            self.close()
             raise SecmanIntegrationError(f"SecMan login failed with HTTP {response.status_code}")
-        return instance
 
     def close(self) -> None:
         self._client.close()
@@ -364,9 +200,30 @@ class IntegrationClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def list_subjects(self, scanner_id: int, *, size: int = 100) -> list[IntegrationSubject]:
+    def capabilities(self) -> dict[str, Any] | None:
+        """Server limits, or ``None`` when the server predates the capabilities endpoint."""
+        if not self._capabilities_loaded:
+            try:
+                response = self._client.get("/api/integrations/v1/capabilities")
+            except httpx.HTTPError as error:
+                raise SecmanIntegrationError("SecMan capabilities request failed", True) from error
+            self._capabilities_loaded = True
+            if response.status_code == 200:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                self._capabilities = payload if isinstance(payload, dict) else None
+        return self._capabilities
+
+    def list_subjects(
+        self, scanner_id: int, *, size: int = 100, use_cache: bool = False
+    ) -> list[IntegrationSubject]:
+        """List a scanner's authorized subjects; ``use_cache`` reuses this client's listing."""
         if size < 1 or size > 100:
             raise ValueError("subject page size must be between 1 and 100")
+        if use_cache and scanner_id in self._subject_cache:
+            return list(self._subject_cache[scanner_id])
         subjects: list[IntegrationSubject] = []
         page = 0
         while True:
@@ -393,6 +250,8 @@ class IntegrationClient:
                 ) from error
             page += 1
             if page >= total_pages:
+                if use_cache:
+                    self._subject_cache[scanner_id] = list(subjects)
                 return subjects
 
     def submit_run(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -405,11 +264,20 @@ class IntegrationClient:
             raise SecmanIntegrationError("SecMan direct run submission returned an invalid ack")
         return ack
 
-    def _submit(self, path: str, body: Mapping[str, Any], label: str) -> dict[str, Any]:
+    def _post(self, path: str, body: Mapping[str, Any], label: str) -> httpx.Response:
         try:
-            response = self._client.post(path, json=dict(body))
+            return self._client.post(path, json=dict(body))
         except httpx.HTTPError as error:
             raise SecmanIntegrationError(f"SecMan {label} request failed", True) from error
+
+    def _submit(self, path: str, body: Mapping[str, Any], label: str) -> dict[str, Any]:
+        response = self._post(path, body, label)
+        if response.status_code == 401 and self._credentials and not self._relogin_used:
+            # One renewal per client: a revoked account must not turn into a login loop.
+            # The identical persisted body (same run key) is sent again.
+            self._relogin_used = True
+            self._authenticate()
+            response = self._post(path, body, label)
         if response.status_code not in {200, 201}:
             raise SecmanIntegrationError(
                 f"http_{response.status_code}",

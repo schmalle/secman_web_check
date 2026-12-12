@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,13 @@ from .secman import (
     pqc_endpoint,
     validate_base_url,
 )
+
+
+def _scanner_version() -> str:
+    try:
+        return importlib.metadata.version("secman-web-check")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def queue_path() -> Path:
@@ -68,7 +76,7 @@ def _target_body(
         and exposure.get("effectiveUrl") == exposure.get("configuredUrl")
     )
     metadata = {
-        "scannerVersion": "0.3.0",
+        "scannerVersion": _scanner_version(),
         "scanMode": mode,
         "profile": document["profile"],
         "profileHash": document.get("profileHash"),
@@ -220,10 +228,29 @@ def direct_templates(
     return result
 
 
+def _check_capabilities(client: IntegrationClient, body: dict[str, Any]) -> None:
+    """Refuse a body the server has advertised it would reject; silent on older servers."""
+    limits = client.capabilities()
+    if limits is None:
+        return
+    modes = limits.get("directModes")
+    if "targetUrl" in body and isinstance(modes, list) and body.get("mode") not in modes:
+        raise DeliveryError("unsupported_mode")
+    max_findings = limits.get("maxFindingsPerRun")
+    if isinstance(max_findings, int) and len(body.get("findings") or []) > max_findings:
+        raise DeliveryError("exceeds_server_limit")
+    max_components = limits.get("maxComponentsPerRun")
+    components = (body.get("inventory") or {}).get("components") or []
+    if isinstance(max_components, int) and len(components) > max_components:
+        raise DeliveryError("exceeds_server_limit")
+
+
 def prepare(client: IntegrationClient, item: dict[str, Any]) -> dict[str, Any]:
     if item.get("kind") == "direct":
-        return dict(item["body"])
-    subjects = client.list_subjects(item["scannerId"])
+        body = dict(item["body"])
+        _check_capabilities(client, body)
+        return body
+    subjects = client.list_subjects(item["scannerId"], use_cache=True)
     subject: IntegrationSubject | None
     if item.get("assetId") is not None:
         # Another scan mode may have a different subject for the exact same asset.
@@ -250,6 +277,7 @@ def prepare(client: IntegrationClient, item: dict[str, Any]) -> dict[str, Any]:
             raise DeliveryError("subject_not_found")
     body = dict(item["body"], subjectId=subject.id)
     body["runKey"] = "secman-web-check-v1:" + hashlib.sha256(canonical(body).encode()).hexdigest()
+    _check_capabilities(client, body)
     return body
 
 
