@@ -644,7 +644,6 @@ def _target_worker(
         else:
             result = scan_target(target, config, **options)
     except Exception:  # noqa: BLE001 - return only sanitized parent-owned failures
-        import sys, traceback; traceback.print_exc(file=sys.stderr)  # DEBUG-TEMP
         result = None
     try:
         connection.send(result)
