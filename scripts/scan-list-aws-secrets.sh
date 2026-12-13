@@ -21,7 +21,7 @@ How to save results to SecMan:
         "SECMAN_SECURITY_SCANNER_ID": "41",
         "SECMAN_VISUAL_SCANNER_ID": "42",            (only for visual mode)
         "SECMAN_EXTENDED_SCANNER_ID": "43",          (only for active/crawl/... checks)
-        "SECMAN_TOKEN": "..."}                       (or SECMAN_USERNAME + SECMAN_PASSWORD)
+        "SECMAN_USERNAME": "...", "SECMAN_PASSWORD": "..."}
      Unknown keys are rejected. Grant the caller secretsmanager:GetSecretValue on it.
   3. Authenticate the AWS CLI (profile, SSO, or instance/task role), then run this script.
      Every run is uploaded; nothing needs --push-to-secman. The secret is never printed.

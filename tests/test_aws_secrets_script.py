@@ -17,11 +17,11 @@ def test_aws_wrapper_exports_allowlisted_secret_without_echoing_values(tmp_path:
         "#!/usr/bin/env bash\n"
         'printf \'%s\\n\' "$*" > "$CALLS"\n'
         'printf \'%s\\n\' \'{"SECMAN_URL":"https://secman.example",'
-        '"SECMAN_TOKEN":"hidden-token","SECMAN_SCANNER_ID":"42"}\'\n',
+        '"SECMAN_PASSWORD":"hidden-password","SECMAN_SCANNER_ID":"42"}\'\n',
     )
     _executable(
         tmp_path / "uv",
-        '#!/usr/bin/env bash\nprintf \'uv %s token=%s\\n\' "$*" "$SECMAN_TOKEN" >> "$CALLS"\n',
+        '#!/usr/bin/env bash\nprintf \'uv %s password=%s\\n\' "$*" "$SECMAN_PASSWORD" >> "$CALLS"\n',
     )
     script = Path(__file__).parents[1] / "scripts" / "scan-with-aws-secrets.py"
     environment = {
@@ -50,5 +50,5 @@ def test_aws_wrapper_exports_allowlisted_secret_without_echoing_values(tmp_path:
     recorded = calls.read_text(encoding="utf-8")
     assert "get-secret-value --secret-id prod/secman/web-check" in recorded
     assert "secman-web-check scan example.com --fail-on none --push-to-secman" in recorded
-    assert "hidden-token" in recorded
-    assert "hidden-token" not in result.stdout + result.stderr
+    assert "hidden-password" in recorded
+    assert "hidden-password" not in result.stdout + result.stderr

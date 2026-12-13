@@ -61,7 +61,7 @@ def test_scan_help_has_secman_examples_for_each_credential_source():
         "--defer-secman",
         "--env-file",
         "--secret-id",
-        "--secman-token-file",
+        "--secman-password-file",
         "SECMAN_URL",
     ):
         assert text in result.output

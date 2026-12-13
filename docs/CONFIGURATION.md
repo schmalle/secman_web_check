@@ -42,7 +42,7 @@ SecMan environment variables:
 - Optional baseline lifecycle approval: `SECMAN_BASELINE_PROFILE_SHA256`, the exact
   canonical passive profile hash reviewed by the operator; absent/mismatched means
   finding and inventory uploads remain non-terminal.
-- Authentication: `SECMAN_TOKEN`, or both `SECMAN_USERNAME` and `SECMAN_PASSWORD`.
+- Authentication: `SECMAN_USERNAME` and `SECMAN_PASSWORD`.
 - Direct import: `SECMAN_DIRECT=1` or `true` is equivalent to `--secman-direct` (requires
   `--push-to-secman`); no scanner IDs are needed and the account needs the SecMan `ADMIN` or
   `VULN` role. See [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
@@ -93,8 +93,8 @@ For Proton Pass, put only `pass://...` references in an environment file and run
 `--env-file FILE`, honors `SECMAN_WEB_CHECK_PASS_ENV_FILE`, and can use a custom
 `SECMAN_PASS_CLI` executable. It always adds `--push-to-secman`.
 `scan-single.sh` and `scan-list.sh` expose the same sources as options (`--env-file`,
-`--secret-id/--region`, `--secman-url`, `--secman-*-scanner-id`, `--secman-token-file`,
-`--secman-password-file`, `--push-to-secman`, `--defer-secman`); tokens and passwords are
+`--secret-id/--region`, `--secman-url`, `--secman-*-scanner-id`, `--secman-username`,
+`--secman-password-file`, `--push-to-secman`, `--defer-secman`); passwords are
 never accepted as command-line values. See [SECMAN.md](SECMAN.md).
 
 For production AWS workloads, store an allowlisted JSON object in Secrets Manager and

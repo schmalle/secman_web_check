@@ -34,19 +34,19 @@ Credentials -- choose ONE source:
        --secman-visual-scanner-id ID     VISUAL scanner               (SECMAN_VISUAL_SCANNER_ID)
        --secman-scanner-id ID            single-mode fallback         (SECMAN_SCANNER_ID)
        --secman-username NAME            service user                 (SECMAN_USERNAME)
-       --secman-token-file FILE          read the API token from FILE (SECMAN_TOKEN)
        --secman-password-file FILE       read the password from FILE  (SECMAN_PASSWORD)
-     There is deliberately no --secman-token/--secman-password flag: argv is visible
+     There is deliberately no --secman-password flag: argv is visible
      to every local user in `ps`. Use a 0600 file, or the environment variable.
   2. Proton Pass CLI:      --env-file FILE   file of pass://... references; implies upload
   3. AWS Secrets Manager:  --secret-id ID [--region REGION]; JSON secret; implies upload
      Do not combine the sources; command-line parameters are not mixed into 2 or 3.
 
 Examples (scan-list.sh shown; scan-single.sh takes one TARGET instead of FILE):
-  # Command-line parameters, token read from a file
+  # Command-line parameters, password read from a file
   ./scripts/scan-list.sh --push-to-secman \
     --secman-url https://secman.example.org --secman-security-scanner-id 41 \
-    --secman-token-file ~/.config/secman/token targets.txt -- --fail-on none
+    --secman-username scanner-user --secman-password-file ~/.config/secman/password \
+    targets.txt -- --fail-on none
 
   # Already exported SECMAN_* variables
   ./scripts/scan-list.sh --push-to-secman targets.txt -- --format json
@@ -58,9 +58,10 @@ Examples (scan-list.sh shown; scan-single.sh takes one TARGET instead of FILE):
   ./scripts/scan-list.sh --secret-id prod/secman/web-check --region eu-central-1 \
     targets.txt -- --fail-on none
 
-  # Direct import, no scanner IDs (token needs the ADMIN or VULN role)
+  # Direct import, no scanner IDs (user needs the ADMIN or VULN role)
   ./scripts/scan-list.sh --push-to-secman --secman-direct \
-    --secman-url https://secman.example.org --secman-token-file ~/.config/secman/token \
+    --secman-url https://secman.example.org --secman-username scanner-user \
+    --secman-password-file ~/.config/secman/password \
     targets.txt -- --pqc-only
 
   # Scan now, upload later
@@ -80,6 +81,9 @@ secman_fail() {
 secman_read_secret_file() {
   local variable=$1 file=$2 value
   [[ -f $file && -r $file ]] || secman_fail "secret file is not readable: $file"
+  local mode
+  mode=$(ls -ld "$file")
+  [[ ${mode:4:6} == ------ ]] || secman_fail "secret file must not be readable by others (chmod 600): $file"
   IFS= read -r value <"$file" || [[ -n $value ]] || true
   [[ -n $value ]] || secman_fail "secret file is empty: $file"
   export "$variable=$value"
@@ -106,7 +110,6 @@ secman_consume_option() {
         --secman-visual-scanner-id) variable=SECMAN_VISUAL_SCANNER_ID ;;
         --secman-scanner-id) variable=SECMAN_SCANNER_ID ;;
         --secman-username) variable=SECMAN_USERNAME ;;
-        --secman-token-file) secman_read_secret_file SECMAN_TOKEN "$2" ;;
         --secman-password-file) secman_read_secret_file SECMAN_PASSWORD "$2" ;;
         *) return 0 ;;
       esac
@@ -148,7 +151,6 @@ secman_validate() {
 secman_exec() {
   local repo_dir
   repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-  cd "$repo_dir"
   local extra=()
   if [[ -n $secman_secret_id ]]; then
     # scan-with-aws-secrets.py always appends --push-to-secman itself.
@@ -166,7 +168,7 @@ secman_exec() {
     command -v "$pass_cli" >/dev/null 2>&1 ||
       secman_fail "Proton Pass CLI not found: $pass_cli (set SECMAN_PASS_CLI to its path)"
     exec "$pass_cli" run --env-file "$secman_env_file" -- \
-      uv run --locked secman-web-check scan "$@" ${extra[@]+"${extra[@]}"}
+      uv run --locked --project "$repo_dir" secman-web-check scan "$@" ${extra[@]+"${extra[@]}"}
   fi
-  exec uv run --locked secman-web-check scan "$@" ${extra[@]+"${extra[@]}"}
+  exec uv run --locked --project "$repo_dir" secman-web-check scan "$@" ${extra[@]+"${extra[@]}"}
 }

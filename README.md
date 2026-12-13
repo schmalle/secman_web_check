@@ -171,13 +171,29 @@ uploaded only with `--secman-direct`. See [CLI reference](docs/CLI.md#post-quant
 
 Find subdomains from Certificate Transparency logs (crt.sh), check their post-quantum
 TLS readiness and import the result into SecMan's "PQC readiness" view without registering
-a scanner (token needs `ADMIN` or `VULN`; only `ADMIN` auto-creates unknown assets):
+a scanner (user needs `ADMIN` or `VULN`; only `ADMIN` auto-creates unknown assets):
 
 ```bash
-export SECMAN_URL=https://secman.example.org SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+export SECMAN_URL=https://secman.example.org SECMAN_USERNAME=scanner-user
+read -rs -p "SecMan password: " SECMAN_PASSWORD; export SECMAN_PASSWORD; echo
 secman-web-check scan --targets-from-crtsh example.com --pqc-only \
   --push-to-secman --secman-direct
 ```
+
+#### SecMan credentials
+
+Use the username and password of a SecMan user holding `VULN` (or `ADMIN` if the scanner
+should auto-create unknown assets). The checker logs in itself and renews an expired
+session once per run, so no token needs to be generated. Prompt for the password instead of
+typing it into your shell history:
+
+```bash
+export SECMAN_URL=https://secman.example.org SECMAN_USERNAME=scanner-user
+read -rs -p "SecMan password: " SECMAN_PASSWORD; export SECMAN_PASSWORD; echo
+```
+
+There is deliberately no password command-line flag, because argv is visible in `ps`.
+Never commit the password.
 
 Only the domain is sent to crt.sh; names must resolve and pass the address policy, and at
 most `--crtsh-max-targets` (default 100) are scanned. See
@@ -387,7 +403,7 @@ A combined run requires the IDs for both selected modes.
 export SECMAN_URL=https://secman.example.invalid
 export SECMAN_SECURITY_SCANNER_ID=41
 export SECMAN_VISUAL_SCANNER_ID=42
-export SECMAN_TOKEN='load-from-your-secret-manager'
+export SECMAN_USERNAME=scanner-user SECMAN_PASSWORD='load-from-your-secret-manager'
 
 uv run --locked secman-web-check scan https://example.com --scan-mode both \
   --format json \
@@ -434,8 +450,8 @@ secret:
 
 `scripts/scan-single.sh` and `scripts/scan-list.sh` do the same directly, so a scan and
 its upload are one command: `--push-to-secman` with `--secman-url`,
-`--secman-security-scanner-id` and `--secman-token-file`; `--env-file FILE` (Proton Pass);
-`--secret-id ID` (AWS); or `--defer-secman` to queue. Tokens are never command-line
+`--secman-security-scanner-id` and `--secman-username`; `--env-file FILE` (Proton Pass);
+`--secret-id ID` (AWS); or `--defer-secman` to queue. Passwords are never command-line
 values. Run `./scripts/scan-list.sh --help` for examples; see [SecMan integration](docs/SECMAN.md).
 
 ## Development and verification

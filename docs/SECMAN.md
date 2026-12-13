@@ -11,7 +11,7 @@ users to a scanner, or to use `--targets-from-secman`.
 
 ```bash
 export SECMAN_URL=https://secman.example.org
-export SECMAN_TOKEN="$(cat ~/.config/secman/token)"   # or SECMAN_USERNAME + SECMAN_PASSWORD
+export SECMAN_USERNAME=scanner-user SECMAN_PASSWORD=...   # read it with `read -rs`
 secman-web-check scan example.com --push-to-secman --secman-direct
 # PQC readiness for every host found in Certificate Transparency logs:
 secman-web-check scan --targets-from-crtsh example.com --pqc-only \
@@ -118,7 +118,7 @@ result-import path; no separate export/import step is required.
 2. Assign their service users and bind only authorized asset subjects.
 3. Set `SECMAN_URL` to the HTTPS origin plus `SECMAN_SECURITY_SCANNER_ID`,
    `SECMAN_EXTENDED_SCANNER_ID`, and/or `SECMAN_VISUAL_SCANNER_ID` for selected modes.
-4. Set `SECMAN_TOKEN`, or set `SECMAN_USERNAME` and `SECMAN_PASSWORD`.
+4. Set `SECMAN_USERNAME` and `SECMAN_PASSWORD`.
 5. Run a local JSON report first, then repeat with `--push-to-secman`.
 
 The client discovers subjects through
@@ -181,25 +181,24 @@ source. `./scripts/scan-list.sh --help` prints the same options with examples.
 
 | Source | Options | Notes |
 | --- | --- | --- |
-| Environment / command-line parameters | `--push-to-secman`, `--secman-url`, `--secman-security-scanner-id`, `--secman-extended-scanner-id`, `--secman-visual-scanner-id`, `--secman-scanner-id`, `--secman-username`, `--secman-token-file`, `--secman-password-file` | Flags override same-named `SECMAN_*` variables |
+| Environment / command-line parameters | `--push-to-secman`, `--secman-url`, `--secman-security-scanner-id`, `--secman-extended-scanner-id`, `--secman-visual-scanner-id`, `--secman-scanner-id`, `--secman-username`, `--secman-password-file` | Flags override same-named `SECMAN_*` variables |
 | Proton Pass CLI | `--env-file FILE` | `pass://` references resolved by `pass-cli run`; implies upload; `SECMAN_PASS_CLI` selects the executable |
 | AWS Secrets Manager | `--secret-id ID [--region REGION]` | One JSON secret with allowlisted `SECMAN_*` keys; implies upload |
 | Any | `--defer-secman` | Queue locally, upload later with `secman-web-check delivery retry`; implies upload |
 
-There is deliberately no `--secman-token` or `--secman-password` flag: command-line
-arguments are visible to every local user in `ps` and end up in shell history. Put the
-token or password in a `0600` file and pass `--secman-token-file` /
-`--secman-password-file` (first line is used), or export the environment variable.
+There is deliberately no `--secman-password` flag: command-line arguments are visible to
+every local user in `ps` and end up in shell history. Put the password in a `0600` file
+and pass `--secman-password-file` (first line is used), or export the environment variable.
 `--secman-*` parameters cannot be combined with `--env-file` or `--secret-id`; the
 wrapper stops with exit 2 rather than guess which value wins. Everything after `--` goes
 to `secman-web-check scan` unchanged.
 
 ```bash
-# 1. Command-line parameters (token from a 0600 file)
+# 1. Command-line parameters (password from a 0600 file)
 ./scripts/scan-list.sh --push-to-secman \
   --secman-url https://secman.example.org \
   --secman-security-scanner-id 41 \
-  --secman-token-file ~/.config/secman/token \
+  --secman-username scanner-user --secman-password-file ~/.config/secman/password \
   targets.txt -- --fail-on none
 
 # 1b. SECMAN_* already exported
@@ -252,9 +251,9 @@ pass-cli login
 ```
 
 The reference file must resolve `SECMAN_URL`, the scanner ID(s) required by the chosen
-mode, and either
-`SECMAN_TOKEN` or the pair `SECMAN_USERNAME` and `SECMAN_PASSWORD`. Do not put resolved
-passwords or tokens in the file. Select another file with `--env-file FILE` or
+mode, and
+`SECMAN_USERNAME` and `SECMAN_PASSWORD`. Do not put resolved
+passwords in the file. Select another file with `--env-file FILE` or
 `SECMAN_WEB_CHECK_PASS_ENV_FILE`; select another executable with `SECMAN_PASS_CLI`.
 
 ## AWS Secrets Manager credentials
@@ -367,7 +366,7 @@ acknowledgement that SecMan accepted it.
   before sending it. Older servers without the endpoint are unaffected.
 - With `SECMAN_USERNAME` / `SECMAN_PASSWORD`, an expired session (HTTP 401) is renewed by
   one new login per delivery run and the same persisted body, with the same run key, is
-  sent again. A second 401 blocks the record. A static `SECMAN_TOKEN` is never renewed.
+  sent again. A second 401 blocks the record.
   Credentials stay in memory only, never in the queue, logs or error codes. This works
   the same for `--env-file` (Proton Pass) and `--secret-id` (AWS Secrets Manager) setups,
   which only resolve the variables.

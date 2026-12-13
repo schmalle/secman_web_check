@@ -36,8 +36,8 @@ same one-line readiness summary, e.g. `Not ready · TLS 1.3 classical key exchan
 planning list. `postQuantumTls` is additive, so `schemaVersion` stays `1.3`.
 
 Reports contain normalized findings and sanitized stage errors. They never contain raw
-HTTP response bodies, unredacted cookie values, authorization headers, passwords, or
-SecMan tokens.
+HTTP response bodies, unredacted cookie values, authorization headers, or
+SecMan passwords.
 Target and finding URLs omit query and fragment values. Incomplete crawling or agent
 coverage marks the target partial, preventing SecMan from resolving absent findings.
 `secman-web-check compare OLD NEW --json` reports introduced, resolved, and unconfirmed

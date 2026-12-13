@@ -19,7 +19,8 @@ How to save results to SecMan:
        SECMAN_URL=pass://Vault/Item/url                  (HTTPS origin of SecMan)
        SECMAN_SECURITY_SCANNER_ID=pass://Vault/Item/id   (VISUAL: SECMAN_VISUAL_SCANNER_ID,
                                                           extended checks: SECMAN_EXTENDED_SCANNER_ID)
-       SECMAN_TOKEN=pass://Vault/Item/token              (or SECMAN_USERNAME + SECMAN_PASSWORD)
+       SECMAN_USERNAME=pass://Vault/Item/username
+       SECMAN_PASSWORD=pass://Vault/Item/password
      The file holds only pass:// references, never secrets. Do not commit a filled-in value.
   3. pass-cli login, then run this script. Every run is uploaded; nothing needs --push-to-secman.
   4. Check delivery:  uv run --locked secman-web-check delivery status

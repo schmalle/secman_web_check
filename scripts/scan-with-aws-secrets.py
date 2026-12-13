@@ -18,7 +18,6 @@ ALLOWED_KEYS = frozenset(
         "SECMAN_SECURITY_SCANNER_ID",
         "SECMAN_EXTENDED_SCANNER_ID",
         "SECMAN_VISUAL_SCANNER_ID",
-        "SECMAN_TOKEN",
         "SECMAN_USERNAME",
         "SECMAN_PASSWORD",
         "SECMAN_VISION_API_KEY",
@@ -103,12 +102,13 @@ def main() -> int:
         "uv",
         "run",
         "--locked",
+        "--project",
+        str(repository),
         "secman-web-check",
         "scan",
         *scan_args,
         "--push-to-secman",
     ]
-    os.chdir(repository)
     os.execvpe(command[0], command, environment)
     return 2  # pragma: no cover - exec replaces this process
 

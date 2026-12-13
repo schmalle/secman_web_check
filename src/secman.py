@@ -190,6 +190,9 @@ class IntegrationClient:
         if response.status_code not in {200, 204}:
             self.close()
             raise SecmanIntegrationError(f"SecMan login failed with HTTP {response.status_code}")
+        if not self._client.cookies.get("secman_auth"):
+            self.close()
+            raise SecmanIntegrationError("SecMan login returned no session (MFA account?)")
 
     def close(self) -> None:
         self._client.close()

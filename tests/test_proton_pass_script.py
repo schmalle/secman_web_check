@@ -13,7 +13,7 @@ def _executable(path: Path, content: str) -> None:
 def test_proton_pass_wrapper_resolves_env_and_enables_secman_upload(tmp_path: Path) -> None:
     calls = tmp_path / "calls.txt"
     env_file = tmp_path / "scanner.env"
-    env_file.write_text("SECMAN_TOKEN=pass://Test/SecMan/token\n", encoding="utf-8")
+    env_file.write_text("SECMAN_PASSWORD=pass://Test/SecMan/password\n", encoding="utf-8")
     _executable(
         tmp_path / "pass-cli",
         "#!/usr/bin/env bash\n"
@@ -45,7 +45,7 @@ def test_proton_pass_wrapper_resolves_env_and_enables_secman_upload(tmp_path: Pa
     recorded = calls.read_text(encoding="utf-8")
     assert f"run --env-file {env_file} --" in recorded
     assert "secman-web-check scan example.com --fail-on none --push-to-secman" in recorded
-    assert "pass://Test/SecMan/token" not in recorded
+    assert "pass://Test/SecMan/password" not in recorded
 
 
 def test_scan_list_wrapper_maps_pqc_only_and_summary_flags(tmp_path: Path) -> None:
@@ -72,6 +72,8 @@ def test_scan_list_wrapper_maps_pqc_only_and_summary_flags(tmp_path: Path) -> No
     assert calls.read_text(encoding="utf-8").split() == [
         "run",
         "--locked",
+        "--project",
+        str(Path(__file__).parents[1]),
         "secman-web-check",
         "scan",
         "--targets-file",
@@ -81,6 +83,29 @@ def test_scan_list_wrapper_maps_pqc_only_and_summary_flags(tmp_path: Path) -> No
         "--fail-on",
         "none",
     ]
+
+
+def test_scan_list_wrapper_keeps_caller_directory_for_relative_paths(tmp_path: Path) -> None:
+    _executable(
+        tmp_path / "uv",
+        "#!/usr/bin/env bash\nprintf '%s\\n%s\\n' \"$PWD\" \"$*\" > \"$CALLS\"\n",
+    )
+    (tmp_path / "targets.txt").write_text("example.com\n", encoding="utf-8")
+    environment = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CALLS": "calls.txt"}
+
+    result = subprocess.run(
+        [str(Path(__file__).parents[1] / "scripts" / "scan-list.sh"), "targets.txt"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    cwd, args = (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
+    assert Path(cwd).resolve() == tmp_path.resolve()
+    assert "--targets-file targets.txt" in args
 
 
 def test_scan_list_wrapper_rejects_unknown_wrapper_flags(tmp_path: Path) -> None:
@@ -99,8 +124,8 @@ def _stub_environment(tmp_path: Path, calls: Path) -> dict[str, str]:
     _executable(
         tmp_path / "uv",
         "#!/usr/bin/env bash\n"
-        'printf \'uv %s url=%s scanner=%s token=%s\\n\' "$*" "$SECMAN_URL"'
-        ' "$SECMAN_SECURITY_SCANNER_ID" "$SECMAN_TOKEN" >> "$CALLS"\n',
+        'printf \'uv %s url=%s scanner=%s password=%s\\n\' "$*" "$SECMAN_URL"'
+        ' "$SECMAN_SECURITY_SCANNER_ID" "$SECMAN_PASSWORD" >> "$CALLS"\n',
     )
     return {
         **os.environ,
@@ -108,7 +133,7 @@ def _stub_environment(tmp_path: Path, calls: Path) -> dict[str, str]:
         "CALLS": str(calls),
         "SECMAN_URL": "",
         "SECMAN_SECURITY_SCANNER_ID": "",
-        "SECMAN_TOKEN": "",
+        "SECMAN_PASSWORD": "",
     }
 
 
@@ -116,11 +141,11 @@ def _run(args: list[str], environment: dict[str, str]) -> subprocess.CompletedPr
     return subprocess.run(args, capture_output=True, text=True, check=False, env=environment)
 
 
-def test_wrappers_upload_with_command_line_parameters_and_token_file(tmp_path: Path) -> None:
+def test_wrappers_upload_with_command_line_parameters_and_password_file(tmp_path: Path) -> None:
     calls = tmp_path / "calls.txt"
-    token = tmp_path / "token"
-    token.write_text("file-token\n", encoding="utf-8")
-    token.chmod(0o600)
+    password = tmp_path / "password"
+    password.write_text("file-password\n", encoding="utf-8")
+    password.chmod(0o600)
     environment = _stub_environment(tmp_path, calls)
 
     result = _run(
@@ -130,8 +155,8 @@ def test_wrappers_upload_with_command_line_parameters_and_token_file(tmp_path: P
             "https://secman.example",
             "--secman-security-scanner-id",
             "41",
-            "--secman-token-file",
-            str(token),
+            "--secman-password-file",
+            str(password),
             "--push-to-secman",
             "example.com",
             "--",
@@ -144,8 +169,30 @@ def test_wrappers_upload_with_command_line_parameters_and_token_file(tmp_path: P
     assert result.returncode == 0, result.stderr
     recorded = calls.read_text(encoding="utf-8")
     assert "scan example.com --fail-on none --push-to-secman" in recorded
-    assert "url=https://secman.example scanner=41 token=file-token" in recorded
-    assert "file-token" not in result.stdout + result.stderr
+    assert "url=https://secman.example scanner=41 password=file-password" in recorded
+    assert "file-password" not in result.stdout + result.stderr
+
+
+def test_wrapper_rejects_password_file_readable_by_others(tmp_path: Path) -> None:
+    password = tmp_path / "password"
+    password.write_text("secret\n", encoding="utf-8")
+    password.chmod(0o644)
+    targets = tmp_path / "targets.txt"
+    targets.write_text("example.com\n", encoding="utf-8")
+
+    result = _run(
+        [
+            str(SCRIPTS / "scan-list.sh"),
+            "--push-to-secman",
+            "--secman-password-file",
+            str(password),
+            str(targets),
+        ],
+        _stub_environment(tmp_path, tmp_path / "calls.txt"),
+    )
+
+    assert result.returncode == 2
+    assert "chmod 600" in result.stderr
 
 
 def test_scan_list_defer_implies_upload_and_forwards_flag(tmp_path: Path) -> None:
@@ -174,7 +221,7 @@ def test_scan_list_defer_implies_upload_and_forwards_flag(tmp_path: Path) -> Non
 def test_scan_list_proton_pass_env_file_resolves_through_pass_cli(tmp_path: Path) -> None:
     calls = tmp_path / "calls.txt"
     env_file = tmp_path / "scanner.env"
-    env_file.write_text("SECMAN_TOKEN=pass://Test/SecMan/token\n", encoding="utf-8")
+    env_file.write_text("SECMAN_PASSWORD=pass://Test/SecMan/password\n", encoding="utf-8")
     targets = tmp_path / "targets.txt"
     targets.write_text("example.com\n", encoding="utf-8")
     environment = _stub_environment(tmp_path, calls)
@@ -205,7 +252,7 @@ def test_scan_single_aws_secret_delegates_to_aws_wrapper(tmp_path: Path) -> None
         "#!/usr/bin/env bash\n"
         'printf \'aws %s\\n\' "$*" > "$CALLS"\n'
         'printf \'%s\\n\' \'{"SECMAN_URL":"https://secman.example",'
-        '"SECMAN_SECURITY_SCANNER_ID":"7","SECMAN_TOKEN":"aws-token"}\'\n',
+        '"SECMAN_SECURITY_SCANNER_ID":"7","SECMAN_PASSWORD":"aws-password"}\'\n',
     )
 
     result = _run(
@@ -226,7 +273,7 @@ def test_scan_single_aws_secret_delegates_to_aws_wrapper(tmp_path: Path) -> None
     assert "--secret-id prod/secman/web-check" in recorded
     assert "--region eu-central-1" in recorded
     assert "scan example.com --defer-secman --push-to-secman" in recorded
-    assert "url=https://secman.example scanner=7 token=aws-token" in recorded
+    assert "url=https://secman.example scanner=7 password=aws-password" in recorded
 
 
 def test_wrappers_reject_conflicting_secman_sources(tmp_path: Path) -> None:
@@ -255,7 +302,7 @@ def test_wrapper_help_lists_every_credential_source_with_examples() -> None:
 def test_scan_list_proton_pass_launcher_defaults_and_forwards(tmp_path: Path) -> None:
     calls = tmp_path / "calls.txt"
     env_file = tmp_path / "scanner.env"
-    env_file.write_text("SECMAN_TOKEN=pass://Test/SecMan/token\n", encoding="utf-8")
+    env_file.write_text("SECMAN_PASSWORD=pass://Test/SecMan/password\n", encoding="utf-8")
     targets = tmp_path / "targets.txt"
     targets.write_text("example.com\n", encoding="utf-8")
     environment = _stub_environment(tmp_path, calls)

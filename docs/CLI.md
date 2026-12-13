@@ -378,7 +378,7 @@ repository directory. `scan-list.sh` forwards `--pqc-only` and `--summary` (also
 accepted as `-pqc-only` and `-summary`) to `scan`; place them before `--`. Use absolute paths for outside files. The Proton
 wrapper accepts `--env-file`, resolves `pass://` references, and always adds upload.
 Both scripts can save results to SecMan: `--push-to-secman`, `--defer-secman`,
-`--secman-url`, `--secman-*-scanner-id`, `--secman-username`, `--secman-token-file`,
+`--secman-url`, `--secman-*-scanner-id`, `--secman-username`,
 `--secman-password-file`, `--env-file FILE` (Proton Pass) or `--secret-id ID [--region R]`
 (AWS Secrets Manager). `--help` on either script and `scan --help` show examples; see
 [SECMAN.md](SECMAN.md#saving-results-to-secman-from-the-wrapper-scripts).

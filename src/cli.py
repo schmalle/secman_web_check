@@ -165,9 +165,6 @@ def _integration_client() -> IntegrationClient:
         base_url = os.environ["SECMAN_URL"]
     except KeyError as error:
         raise SecmanIntegrationError("SecMan environment configuration is incomplete") from error
-    token = os.environ.get("SECMAN_TOKEN")
-    if token:
-        return IntegrationClient(base_url, token)
     try:
         return IntegrationClient.login(
             base_url,
@@ -334,14 +331,14 @@ _SCAN_EPILOG = """
 [bold]Saving results to SecMan[/bold] (off by default; HTTPS only, TLS always verified)
 
 Needs SECMAN_URL, the scanner ID(s) for the selected mode (SECMAN_SECURITY_SCANNER_ID,
-SECMAN_EXTENDED_SCANNER_ID, SECMAN_VISUAL_SCANNER_ID) and SECMAN_TOKEN or
+SECMAN_EXTENDED_SCANNER_ID, SECMAN_VISUAL_SCANNER_ID) and
 SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visible in `ps`.
 
 [bold]Examples[/bold]
 
   Environment variables:
     export SECMAN_URL=https://secman.example.org SECMAN_SECURITY_SCANNER_ID=41
-    export SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+    export SECMAN_USERNAME=scanner-user SECMAN_PASSWORD=...
     secman-web-check scan example.com --push-to-secman
 
   Queue now, upload later (no credentials needed until retry):
@@ -350,7 +347,7 @@ SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visibl
 
   Command-line parameters via the wrapper scripts:
     ./scripts/scan-list.sh --push-to-secman --secman-url URL targets.txt
-    (also --secman-*-scanner-id ID and --secman-token-file FILE; see --help)
+    (also --secman-*-scanner-id ID and --secman-password-file FILE; see --help)
 
   Proton Pass CLI (file of pass:// references):
     ./scripts/scan-list.sh --env-file .env targets.txt -- --scan-mode both
@@ -358,8 +355,8 @@ SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visibl
   AWS Secrets Manager (one JSON secret with the SECMAN_* keys):
     ./scripts/scan-list.sh --secret-id prod/secman/web-check targets.txt
 
-  Direct import, no scanner registration (ADMIN or VULN token; only ADMIN auto-creates assets):
-    export SECMAN_URL=https://secman.example.org SECMAN_TOKEN="$(cat ~/.config/secman/token)"
+  Direct import, no scanner registration (ADMIN or VULN user; only ADMIN auto-creates assets):
+    export SECMAN_URL=https://secman.example.org SECMAN_USERNAME=scanner-user SECMAN_PASSWORD=...
     secman-web-check scan example.com --push-to-secman --secman-direct
     (POST /api/integrations/v1/direct-runs; env SECMAN_DIRECT=1 is equivalent)
 

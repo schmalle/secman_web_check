@@ -37,6 +37,5 @@ if ! command -v "$pass_cli" >/dev/null 2>&1; then
   exit 2
 fi
 
-cd "$repo_dir"
 exec "$pass_cli" run --env-file "$env_file" -- \
-  uv run --locked secman-web-check scan "$@" --push-to-secman
+  uv run --locked --project "$repo_dir" secman-web-check scan "$@" --push-to-secman

@@ -187,7 +187,7 @@ def test_expired_session_logs_in_once_and_resends_the_same_body() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, request.content))
         if request.url.path == "/api/auth/login":
-            return httpx.Response(200)
+            return httpx.Response(200, headers={"set-cookie": "secman_auth=jwt; Path=/"})
         state["posts"] += 1
         return httpx.Response(401) if state["posts"] == 1 else httpx.Response(200, json={"id": 1})
 
@@ -205,7 +205,7 @@ def test_second_unauthorized_response_blocks_instead_of_looping() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/auth/login":
             logins.append(1)
-            return httpx.Response(200)
+            return httpx.Response(200, headers={"set-cookie": "secman_auth=jwt; Path=/"})
         return httpx.Response(401)
 
     with _login_client(handler) as client:
@@ -216,6 +216,11 @@ def test_second_unauthorized_response_blocks_instead_of_looping() -> None:
 
     assert first.value.retryable is False
     assert len(logins) == 1
+
+
+def test_login_without_session_cookie_is_rejected() -> None:
+    with pytest.raises(SecmanIntegrationError, match="no session"):
+        _login_client(lambda request: httpx.Response(200))._authenticate()
 
 
 def test_static_token_never_logs_in_again() -> None:
