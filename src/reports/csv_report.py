@@ -6,7 +6,7 @@ import csv
 import io
 from pathlib import Path
 
-from ..models import ScanRun, public_url
+from ..models import PqcStatus, ScanRun, public_url
 from .common import atomic_write, browser_http_label, flag_label, pqc_label, redirect_label
 
 _COLUMNS = (
@@ -32,6 +32,15 @@ _COLUMNS = (
     "browser_navigation_hops",
     "post_quantum_tls",
 )
+
+
+_PQC_VERDICTS = {
+    PqcStatus.PQ_PREFERRED: "yes",
+    PqcStatus.PQ_SUPPORTED: "partial",
+    PqcStatus.CLASSICAL_ONLY: "no",
+    PqcStatus.NO_TLS13: "no",
+    PqcStatus.INCONCLUSIVE: "unknown",
+}
 
 
 def _cell(value: object) -> str:
@@ -73,4 +82,22 @@ def write_csv(run: ScanRun, path: Path) -> Path:
                     pqc_label(target.pqc),
                 )
             )
+    return atomic_write(path, output.getvalue())
+
+
+def write_pqc_csv(run: ScanRun, path: Path) -> Path:
+    """One line per target with its post-quantum verdict, including targets without findings."""
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("target", "ok", "pqc_status", "preferred_group", "reason"))
+    for target in run.targets:
+        pqc = target.pqc
+        row = (
+            public_url(target.target.url),
+            _PQC_VERDICTS[pqc.status] if pqc else "unknown",
+            pqc.status.value if pqc else "NOT_CHECKED",
+            pqc.preferred_group if pqc else None,
+            pqc.reason if pqc else None,
+        )
+        writer.writerow(_cell(value) for value in row)
     return atomic_write(path, output.getvalue())

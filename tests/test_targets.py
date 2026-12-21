@@ -62,6 +62,27 @@ def test_load_targets_skips_comments_and_preserves_first_normalized_url(tmp_path
     assert loaded.skipped == ()
 
 
+def test_load_targets_accepts_pasted_lists(tmp_path: Path) -> None:
+    path = tmp_path / "targets.txt"
+    path.write_text(
+        "\ufeffhttps://a.example.com/, https://b.example.com/;https://c.example.com/x,y\n"
+        "d.example.com e.example.com,  # note\n"
+        "https://f.example.com/app/#/route\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_targets(None, path, strict=True)
+
+    assert [target.url for target in loaded.targets] == [
+        "https://a.example.com/",
+        "https://b.example.com/",
+        "https://c.example.com/x,y",
+        "https://d.example.com/",
+        "https://e.example.com/",
+        "https://f.example.com/app/",
+    ]
+
+
 def test_load_targets_skips_invalid_lines_without_strict(tmp_path: Path) -> None:
     path = tmp_path / "targets.txt"
     path.write_text(

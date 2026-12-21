@@ -487,6 +487,8 @@ def test_pqc_only_is_forwarded_and_summary_replaces_the_target_report(monkeypatc
             str(targets),
             "--pqc-only",
             "--summary",
+            "--pqc-csv",
+            str(tmp_path / "pqc.csv"),
             "--output-dir",
             str(tmp_path / "out"),
             "--format",
@@ -502,6 +504,11 @@ def test_pqc_only_is_forwarded_and_summary_replaces_the_target_report(monkeypatc
     # Neither per-target progress lines nor per-target report blocks are printed.
     assert "[1/2]" not in result.output
     assert "HTTP redirect followed" not in result.output
+    assert (tmp_path / "pqc.csv").read_text(encoding="utf-8").splitlines() == [
+        "target,ok,pqc_status,preferred_group,reason",
+        "https://a.example/,yes,PQ_PREFERRED,x25519,",
+        "https://b.example/,no,CLASSICAL_ONLY,x25519,",
+    ]
 
 
 @pytest.mark.parametrize(

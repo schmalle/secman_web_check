@@ -15,6 +15,8 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 from .config import ScannerConfig
 
 _EXPLICIT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+# A comma or semicolon separates only before a space, a URL or the end: URL paths may contain them.
+_LIST_SEPARATOR = re.compile(r"\s+|[,;](?=\s|https?://|$)", re.IGNORECASE)
 _RFC1918_NETWORKS = (
     ipaddress.IPv4Network("10.0.0.0/8"),
     ipaddress.IPv4Network("172.16.0.0/12"),
@@ -180,10 +182,8 @@ def load_targets(
     if single is not None:
         values.append((single, None))
     if file is not None:
-        for line in file.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                values.append((stripped, None))
+        for line in file.read_text(encoding="utf-8-sig").splitlines():
+            values.extend((value, None) for value in _split_targets(line))
     if csv_file is not None:
         values.extend(_load_csv_values(csv_file, strict=strict, skipped=skipped))
 
@@ -208,6 +208,18 @@ def load_targets(
             seen[target.url] = aws_account_number
             targets.append(target)
     return LoadedTargets(targets=tuple(targets), skipped=tuple(skipped))
+
+
+def _split_targets(line: str) -> list[str]:
+    """Split one list entry into targets, dropping comments and URL fragments."""
+    values: list[str] = []
+    for token in _LIST_SEPARATOR.split(line):
+        if token.startswith("#"):
+            break
+        if token:
+            # A fragment is never sent to the server, so a pasted browser URL stays scannable.
+            values.append(token.partition("#")[0])
+    return values
 
 
 def _load_csv_values(
@@ -238,7 +250,7 @@ def _load_csv_values(
                     raise TargetError(reason)
                 skipped.append(SkippedTarget(value=target, reason=reason))
                 continue
-            values.extend((candidate, account) for candidate in target.split())
+            values.extend((candidate, account) for candidate in _split_targets(target))
     return values
 
 

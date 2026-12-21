@@ -28,7 +28,7 @@ Exactly one target source is required:
 | Input | Behavior |
 | --- | --- |
 | Positional `TARGET` | HTTP(S) URL or hostname; HTTPS assumed without scheme |
-| `--targets-file PATH` | UTF-8, one target per line; comments/blanks ignored |
+| `--targets-file PATH` | UTF-8 targets, separated by line, space, or `, `/`; `; `#` comments and URL fragments dropped |
 | `--targets-csv PATH` | Exact `awsAccountNumber,target` header; 9–12 digit account number; whitespace-separated targets allowed in a cell |
 | `--targets-from-secman` | Authorized subjects bound to the selected scanner; requires SecMan configuration |
 | `--targets-from-crtsh DOMAIN` | Subdomains of `DOMAIN` from crt.sh Certificate Transparency data; see below |
@@ -52,7 +52,7 @@ invalid JSON) abort with exit 2. The discovery counts are not stored in the JSON
 
 Duplicates are normalized. Conflicting CSV account bindings fail. Invalid list lines
 are skipped with stderr warnings; `--strict` aborts on the first invalid line. Invalid
-headers, unreadable files and all-invalid lists abort. URL credentials/fragments,
+headers, unreadable files and all-invalid lists abort. URL credentials, fragments (outside list files),
 unsupported schemes, wildcard host patterns (`*.example.com`) and denied addresses are
 rejected. A target whose hostname has no DNS answer fails with
 `Target hostname did not resolve in DNS`. Quote URLs with shell metacharacters.
@@ -70,6 +70,9 @@ rejected. A target whose hostname has no DNS answer fails with
 | `--push-to-secman` | off | Upload atomic mode-specific snapshots through REST v1 |
 | `--pqc-only` | off | Run only the post-quantum TLS readiness probe; see below |
 | `--summary` | off | Print aggregate counts instead of per-target results and progress lines |
+
+`--pqc-csv PATH` additionally writes one line per target (`target,ok,pqc_status,preferred_group,reason`;
+`ok` is `yes`, `partial`, `no` or `unknown`), including targets without findings.
 
 Every run also writes `<run-id>.csv` to the output directory, whatever `--format` says: one
 line per finding (newlines inside a value are collapsed to spaces, and values starting with

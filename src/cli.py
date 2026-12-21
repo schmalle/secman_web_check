@@ -35,7 +35,15 @@ from .external_scanners import SUPPORTED_SCANNERS
 from .intelligence import load_snapshot, update_snapshot
 from .models import ScanRun, Severity, TargetResult, TargetStatus, public_url
 from .orchestrator import scan_all
-from .reports import render_summary, render_terminal, write_csv, write_html, write_json, write_sarif
+from .reports import (
+    render_summary,
+    render_terminal,
+    write_csv,
+    write_html,
+    write_json,
+    write_pqc_csv,
+    write_sarif,
+)
 from .reports.common import atomic_write
 from .reports.compare import compare_reports
 from .secman import (
@@ -584,6 +592,13 @@ def scan(
             help="Print aggregate counts instead of per-target results and progress lines.",
         ),
     ] = False,
+    pqc_csv: Annotated[
+        Path | None,
+        typer.Option(
+            "--pqc-csv",
+            help="Also write one CSV line per target with its post-quantum TLS verdict.",
+        ),
+    ] = None,
     browser_discovery: Annotated[
         bool,
         typer.Option(
@@ -1013,6 +1028,8 @@ def scan(
         )
         try:
             _write_reports(run, requested, output_dir, summary=summary)
+            if pqc_csv is not None:
+                console.print(f"PQC CSV report: {write_pqc_csv(run, pqc_csv)}")
             if push_to_secman:
                 _write_reports(run, ("json",), output_dir)
             if (

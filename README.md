@@ -158,8 +158,28 @@ Scan the example target list and write every format:
   --fail-on medium
 ```
 
-Check only post-quantum TLS readiness for a host list and print just the aggregate
-summary (no HTTP checks, no per-target output):
+Check only post-quantum TLS readiness for a host list (no HTTP checks). The file has one
+HTTPS host or URL per line; `#` starts a comment line:
+
+```bash
+uv run --locked secman-web-check scan --targets-file "$HOME/hosts.txt" \
+  --pqc-only --fail-on none
+```
+
+To get a CSV with one line per domain saying which is ready, add `--pqc-csv PATH`:
+
+```bash
+./scripts/scan-list.sh --pqc-only --summary "$HOME/hosts.txt" -- \
+  --pqc-csv pqc-result.csv --fail-on none
+```
+
+The columns are `target,ok,pqc_status,preferred_group,reason`. `ok` is `yes` (post-quantum
+key exchange preferred), `partial` (accepted, but a classical one preferred), `no`
+(classical only or no TLS 1.3) or `unknown` (not checked or inconclusive). Skipped invalid
+input lines are not listed.
+
+Add `--summary` to print only the aggregate counts instead of per-target results. An
+inconclusive probe still exits with code 2. The wrapper script does the same:
 
 ```bash
 ./scripts/scan-list.sh --pqc-only --summary "$HOME/hosts.txt" -- --fail-on none
@@ -279,8 +299,9 @@ and never establish resolution by absence.
 Supply exactly one positional target, one `--targets-file`, one `--targets-csv`, or
 `--targets-from-secman`.
 Hostnames without a scheme use HTTPS. Plain target files are UTF-8, one URL or hostname
-per line; blank lines and lines beginning with `#` are ignored, and normalized
-duplicates are removed.
+per line. Several targets on one line may be separated by spaces, or by a comma or
+semicolon followed by a space or an `http(s)://` URL. Blank lines and `#` comments are
+ignored, URL fragments in list files are dropped, and normalized duplicates are removed.
 
 ```bash
 secman-web-check scan example.com
@@ -318,7 +339,7 @@ by the current mode. Subjects without a URI are not guessed from their name. Loa
 targets retain the exact subject and asset IDs, so a subsequent upload cannot bind the
 observation to a same-hostname asset by mistake.
 
-User information, URL fragments, non-HTTP schemes, and denied network addresses are
+User information, URL fragments (on the command line), non-HTTP schemes, and denied network addresses are
 rejected. Every DNS answer and redirect is revalidated. Approved connections pin the
 resolved IP while retaining the hostname for HTTP `Host`, TLS SNI, and certificate
 verification.

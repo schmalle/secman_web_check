@@ -38,8 +38,12 @@ while [[ $# -gt 0 && $1 != -- ]]; do
   esac
   shift
 done
-if [[ -z $targets_file || ! -r $targets_file ]]; then
+if [[ -z $targets_file ]]; then
   echo "$usage" >&2
+  exit 2
+fi
+if [[ ! -r $targets_file ]]; then
+  echo "$0: target file does not exist or is not readable: $targets_file" >&2
   exit 2
 fi
 if [[ ${1:-} == -- ]]; then

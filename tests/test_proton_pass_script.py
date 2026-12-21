@@ -117,6 +117,16 @@ def test_scan_list_wrapper_rejects_unknown_wrapper_flags(tmp_path: Path) -> None
     assert "usage:" in result.stderr
 
 
+def test_scan_list_wrapper_reports_missing_target_file(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "scripts" / "scan-list.sh"
+    missing = tmp_path / "hosts.txt"
+    result = subprocess.run(
+        [str(script), "--pqc-only", str(missing)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 2
+    assert f"target file does not exist or is not readable: {missing}" in result.stderr
+
+
 SCRIPTS = Path(__file__).parents[1] / "scripts"
 
 
