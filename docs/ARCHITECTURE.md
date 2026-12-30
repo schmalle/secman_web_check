@@ -81,7 +81,7 @@ These counters do not count encrypted requests or individual TLS messages inside
 The parent terminates an expired target worker and its process group on POSIX, retaining
 sibling results. Direct `scan_target` calls do not have that process boundary. SSLyze direct connections use the narrow `tls_transport.py` hook: every TCP dial
 revalidates DNS and holds a shared admission lease until its socket closes. Python
-global sockets are not patched. The supported SSLyze 6.x helper is restored after scanning.
+global sockets are not patched. The supported SSLyze 7.x helper is restored after scanning.
 
 ### Visual pass
 

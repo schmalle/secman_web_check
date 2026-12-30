@@ -1,4 +1,4 @@
-"""Narrow SSLyze 6.x connection hook: validate and lease every actual TCP socket."""
+"""Narrow SSLyze 7.x connection hook: validate and lease every actual TCP socket."""
 
 from __future__ import annotations
 

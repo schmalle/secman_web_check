@@ -88,7 +88,7 @@ def test_scan_list_wrapper_maps_pqc_only_and_summary_flags(tmp_path: Path) -> No
 def test_scan_list_wrapper_keeps_caller_directory_for_relative_paths(tmp_path: Path) -> None:
     _executable(
         tmp_path / "uv",
-        "#!/usr/bin/env bash\nprintf '%s\\n%s\\n' \"$PWD\" \"$*\" > \"$CALLS\"\n",
+        '#!/usr/bin/env bash\nprintf \'%s\\n%s\\n\' "$PWD" "$*" > "$CALLS"\n',
     )
     (tmp_path / "targets.txt").write_text("example.com\n", encoding="utf-8")
     environment = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CALLS": "calls.txt"}
