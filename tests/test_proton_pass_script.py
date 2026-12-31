@@ -417,3 +417,48 @@ def test_wrapper_help_documents_secman_direct() -> None:
         [str(SCRIPTS / "scan-list.sh"), "--help"], capture_output=True, text=True, check=False
     )
     assert "--secman-direct" in result.stdout
+
+
+PQC_IMPORT = Path(__file__).parents[1] / "examples" / "pqc-import.sh"
+
+
+def test_pqc_import_uploads_directly_and_dry_run_does_not(tmp_path: Path) -> None:
+    calls = tmp_path / "calls.txt"
+    _executable(tmp_path / "uv", '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" > "$CALLS"\n')
+    targets = tmp_path / "my targets.csv"
+    targets.write_text("awsAccountNumber,target,owner\n", encoding="utf-8")
+    environment = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "SECMAN_URL": "https://secman.example",
+        "SECMAN_USERNAME": "scanner-user",
+        "SECMAN_PASSWORD": "stub-password",
+    }
+
+    result = _run([str(PQC_IMPORT), str(targets)], environment)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls.read_text(encoding="utf-8")
+    assert f"scan --targets-csv {targets} --pqc-only --fail-on none" in recorded
+    assert "--push-to-secman --secman-direct" in recorded
+    assert "stub-password" not in recorded
+
+    environment = {**environment, "SECMAN_PASSWORD": "", "SECMAN_DIRECT": "1"}
+    result = _run([str(PQC_IMPORT), "--dry-run", str(targets)], environment)
+
+    assert result.returncode == 0, result.stderr
+    assert "secman" not in calls.read_text(encoding="utf-8").split("--pqc-only")[1]
+
+
+def test_pqc_import_requires_credentials_and_has_help(tmp_path: Path) -> None:
+    targets = tmp_path / "targets.csv"
+    targets.write_text("awsAccountNumber,target,owner\n", encoding="utf-8")
+    environment = {**os.environ, "SECMAN_URL": "", "SECMAN_USERNAME": "", "SECMAN_PASSWORD": ""}
+
+    missing = _run([str(PQC_IMPORT), str(targets)], environment)
+
+    assert missing.returncode == 2
+    assert "SECMAN_URL" in missing.stderr
+    shown = _run([str(PQC_IMPORT), "-h"], environment)
+    assert shown.returncode == 0 and "--dry-run" in shown.stdout

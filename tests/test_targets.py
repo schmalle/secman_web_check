@@ -333,3 +333,52 @@ def test_target_results_accept_immutable_normalized_targets() -> None:
     result = TargetResult(normalize_target("example.com"), TargetStatus.SUCCESS)
 
     assert result.target.url == "https://example.com/"
+
+
+def test_load_targets_csv_reads_the_optional_owner_column(tmp_path: Path) -> None:
+    path = tmp_path / "targets.csv"
+    path.write_text(
+        "awsAccountNumber,target,owner\n"
+        "111122223333,example.com, platform-team@example.org \n"
+        ",example.org,web-team@example.org\n"
+        "444455556666,other.example,  \n",
+        encoding="utf-8",
+    )
+
+    loaded = load_targets(None, None, path, strict=True)
+
+    assert [(t.aws_account_number, t.url, t.owner) for t in loaded.targets] == [
+        ("111122223333", "https://example.com/", "platform-team@example.org"),
+        (None, "https://example.org/", "web-team@example.org"),
+        ("444455556666", "https://other.example/", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "awsAccountNumber,target,owner\n,example.com,\n",
+        "awsAccountNumber,target,owner\n123,example.com,team\n",
+        f"awsAccountNumber,target,owner\n111122223333,example.com,{'o' * 256}\n",
+        'awsAccountNumber,target,owner\n111122223333,example.com,"a\nb"\n',
+        "awsAccountNumber,target,owner\n111122223333,example.com,a\x00b\n",
+        "awsAccountNumber,target,owner\n111122223333,example.com,team,extra\n",
+        "awsAccountNumber,target,owner\n111122223333,example.com,a\n111122223333,EXAMPLE.COM,b\n",
+        "awsAccountNumber,target,name\n111122223333,example.com,a\n",
+    ],
+)
+def test_load_targets_csv_rejects_bad_owner_rows(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "targets.csv"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(TargetError):
+        load_targets(None, None, path, strict=True)
+
+
+def test_example_owner_csv_loads() -> None:
+    path = Path(__file__).parents[1] / "examples" / "targets-owners.csv"
+
+    loaded = load_targets(None, None, path, strict=True)
+
+    assert len(loaded.targets) == 3
+    assert all(target.owner for target in loaded.targets)

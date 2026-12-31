@@ -49,8 +49,8 @@ snapshot resolves findings of *its own* scanner that are absent from it. A PQC-o
 covers just `WEB-TLS-PQC-KEX-MISSING` and `WEB-TLS-PQC-KEX-NOT-PREFERRED`; sending it to the
 `security` scanner would resolve every other open finding. Hence `--pqc-only` is accepted
 only with `--secman-direct`, and `--pqc-only` with scanner-based upload is still rejected.
-Lifecycle consequence: a SUCCESS, complete PQC run resolves earlier PQC findings that no
-longer apply. Baseline `security` runs resolve only under the same approved-profile
+Lifecycle consequence: a successful live PQC probe resolves earlier PQC findings that no
+longer apply; failed and inconclusive probes resolve nothing. Baseline `security` runs resolve only under the same approved-profile
 conditions as scanner-based uploads (`SECMAN_BASELINE_PROFILE_SHA256`, HTTP 200, no
 redirect, no query); `security-extended` and `visual` never resolve by absence.
 `delivery upload --direct` (saved reports) never resolves (`completeCoverage=false`).
@@ -71,7 +71,7 @@ FAILED and SKIPPED runs do not update it, and an older run never overwrites a ne
 Body shape: [tests/fixtures/integration-direct-run-v1.json](../tests/fixtures/integration-direct-run-v1.json)
 (an exact copy of SecMan's `docs/contracts/integration-direct-run-v1.json`; a test pins
 its key set). Top-level keys: `mode`, `targetUrl` (no query or fragment), `awsAccountNumber`
-(`null` or 9-12 digits), `runKey` (`secman-web-check-direct-v1:` + SHA-256 of the canonical
+(`null` or 9-12 digits), `owner` (optional; present only when the CSV row names one), `runKey` (`secman-web-check-direct-v1:` + SHA-256 of the canonical
 body, so identical content replays idempotently), `status`, `completeCoverage`,
 `startedAt`, `completedAt`, `metadataJson`, `findings` (at most 500, same objects as
 `/runs`), `inventory` (security modes only, else `null`) and `pqc` (`null` for `visual`
@@ -273,7 +273,8 @@ environment.
 
 ## AWS target CSV
 
-`--targets-csv` accepts UTF-8 CSV with this exact header:
+`--targets-csv` accepts UTF-8 CSV with the header `awsAccountNumber,target` or
+`awsAccountNumber,target,owner`:
 
 ```csv
 awsAccountNumber,target
@@ -285,7 +286,13 @@ Each account number must contain 9 to 12 digits and each target must pass the no
 and network-policy validation. A target cell may list several whitespace-separated
 targets; each is handled as its own row under the same account number. Blank targets,
 unexpected columns, malformed rows, and the same normalized target assigned to
-different accounts are rejected before scanning.
+different accounts or owners are rejected before scanning.
+
+`owner` is optional per row: at most 255 characters, no control characters. A row with an
+owner may leave `awsAccountNumber` blank. The owner appears in the JSON report and is sent
+only to `direct-runs`, not to the scanner-based `/runs` endpoint. Deploy a SecMan backend
+that understands `owner` before using it. `examples/pqc-import.sh` scans such a file with
+`--pqc-only` and imports it (`--dry-run` uploads nothing).
 The account is included in the JSON report and in the SecMan subject-selection step.
 A ready-to-edit example is available at `testdata/targets-aws.csv`.
 

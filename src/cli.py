@@ -393,7 +393,7 @@ def scan(
         Path | None,
         typer.Option(
             "--targets-csv",
-            help="CSV file with the exact header awsAccountNumber,target.",
+            help="CSV file with the exact header awsAccountNumber,target[,owner].",
         ),
     ] = None,
     targets_from_secman: Annotated[
