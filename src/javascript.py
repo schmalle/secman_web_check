@@ -83,6 +83,8 @@ def inventory_javascript(
                     truncated=script.truncated,
                 )
             )
+            if script.excluded_redirect:
+                continue
             if script.blocked_redirect_reason or script.status_code != 200:
                 errors.append("JavaScript collection was incomplete or its redirect was blocked")
             if script.truncated:

@@ -8,12 +8,12 @@ import re
 import socket
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
-from .config import ScannerConfig
+from .config import Exclusions, ScannerConfig
 
 _EXPLICIT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 # A comma or semicolon separates only before a space, a URL or the end: URL paths may contain them.
@@ -106,11 +106,12 @@ class AddressPolicy:
     """Permit public IP addresses and optionally RFC1918/ULA addresses."""
 
     allow_private: bool = False
+    exclusions: Exclusions = field(default_factory=Exclusions)
 
     @classmethod
     def from_config(cls, config: ScannerConfig) -> AddressPolicy:
         """Create the address policy selected by scanner configuration."""
-        return cls(allow_private=config.allow_private_targets)
+        return cls(allow_private=config.allow_private_targets, exclusions=config.exclusions)
 
     def allows(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         """Return whether an address is eligible for an outbound scanner connection."""
@@ -271,6 +272,8 @@ def resolve_allowed(
     resolver: Callable[..., object] = socket.getaddrinfo,
 ) -> tuple[str, ...]:
     """Resolve a target only when every DNS answer is allowed by policy."""
+    if policy.exclusions.excludes(target.host):
+        raise AddressDenied(f"target {target.host} is excluded")
     port = target.port if target.port is not None else (443 if target.scheme == "https" else 80)
     answers = cast(
         list[tuple[object, object, int, str, tuple[str, ...]]],

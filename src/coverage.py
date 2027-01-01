@@ -22,11 +22,13 @@ def revision(*names: str) -> str:
 
 def manifest(config: ScannerConfig, **options: Any) -> str:
     """Never include keys, raw targets, example values or prompt text in provenance."""
+    settings = asdict(config)
+    del settings["exclusions"]  # host names
     return json.dumps(
         {
             "version": 1,
             "scannerVersion": "0.3.0",
-            "config": asdict(config),
+            "config": settings,
             "rulesRevision": revision(
                 "checks/registry.py",
                 "checks/active.py",

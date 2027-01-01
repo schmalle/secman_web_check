@@ -34,7 +34,7 @@ access. More than one accessible match fails with `409` rather than guessing.
 ### Per-mode system scanners
 
 SecMan lazily creates one internal system scanner per mode on first use
-(`secman-web-check direct (<mode>)`, stale after 24 h). An administrator can disable one in
+(`secman-web-check direct (<mode>)`, stale after 192 h; 24 h on older servers). An administrator can disable one in
 the scanner settings; a disabled scanner answers `403`.
 
 | `mode` | System scanner | Source | Sent when |
@@ -106,6 +106,81 @@ secman-web-check delivery upload --report scan-output/RUN.json --direct --mode s
 `--mode` is `security`, `security-extended`, `visual` or (with `--direct`) `pqc`; `--direct`
 and `--scanner-id` are mutually exclusive. With `--mode pqc` only the two PQC findings of
 the report are forwarded.
+
+## Recurring checks of every SecMan web asset
+
+`scripts/scan-recurring.sh` checks all web assets SecMan knows and reports the results
+back, so SecMan can show whether each one was checked on time. It needs a SecMan server
+with integration contract version 2 and a user with the `ADMIN` or `VULN` role.
+
+```bash
+./scripts/scan-recurring.sh --env-file ~/.config/secman/pass.env            # Proton Pass
+./scripts/scan-recurring.sh --secret-id prod/secman/web-check               # AWS Secrets Manager
+./scripts/scan-recurring.sh --env-file FILE --exclude-hosts-file exclude.txt
+./scripts/scan-recurring.sh --env-file FILE --dry-run                       # print the command only
+```
+
+The Proton Pass file holds `SECMAN_URL`, `SECMAN_USERNAME` and `SECMAN_PASSWORD` as
+`pass://` references; the AWS secret is one JSON object with the same keys. Credentials are
+never arguments and do not belong in this repository.
+
+The script runs `scan --targets-from-secman-assets --push-to-secman --secman-direct`, by
+default with `--pqc-only`. `--security` runs the passive baseline scan instead. Neither adds
+active checks.
+
+- Targets come from `GET /api/integrations/v1/scan-targets` and are reported by asset ID,
+  so no asset is ever created. The URL host must match the asset.
+- `--exclude-hosts-file` takes one host or `*.suffix` per line. `*.example.com` covers
+  subdomains, not `example.com` itself. A line that cannot be read stops the run. A listed
+  host is never contacted: it is not scanned, and a redirect to it (also from
+  `security.txt`) is not followed. With `--security` the report and the upload list such a
+  redirect as a skipped check, not a failure, and that target resolves no earlier finding.
+- A host name SecMan cannot read (an underscore, non-ASCII characters) is not scanned. The
+  run names it and counts it like any other unusable URL.
+- Private and reserved addresses stay refused unless `--allow-private-targets` is given.
+  A refused target is uploaded as `SKIPPED` with a diagnostic and is not contacted.
+- The TLS probe checks an `http://` asset without a port, or with port 80, at
+  `https://<host>:443`. An `http://` asset on another port has no TLS endpoint to judge and is
+  uploaded as `SKIPPED`. `--security` scans the URL as it is.
+- Scans and uploads run in groups of 50. Each group writes its own report files
+  (`--output-dir`, default `~/.local/state/secman-web-check/recurring`). Old report files
+  are not deleted.
+- A screenshot over 700 KiB is sent as a JPEG of lower quality. If none fits, only the
+  screenshot is left out, with a note; the findings are still uploaded.
+- A failed SecMan login is not repeated for the other records, because repeated failures
+  lock the account. The run ends after the current group with exit 2.
+- A newer result replaces an older queued one for the same asset if that older one was
+  rejected or never sent. A request that was sent but not acknowledged is always sent again
+  first.
+- Only one run at a time; a second one exits with 2.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Everything delivered; no target partial or failed |
+| `2` | Operational failure: delivery pending or blocked, SecMan unreachable, or already running |
+| `3` | Everything delivered, but some targets were failed or only partly checked |
+
+Skipped targets (refused address, no TLS endpoint, or a URL from SecMan that cannot be used)
+do not change the exit code. The run prints how many there were. A target with an unusable URL
+is not uploaded.
+
+Schedule examples for cron, systemd and launchd are in `examples/schedule/`.
+
+## What is uploaded (contract version 2)
+
+The client reads `GET /api/integrations/v1/capabilities` before sending. With contract
+version 2 each finding also carries `ruleId`, `validation` and `detectedBy`, and each run
+carries `diagnostics`: error messages reduced to host names, the analysis stages, counters,
+and redirect host names. No query strings, response bodies or header values are sent. With
+an older server these fields are left out and `--targets-from-secman-assets` is refused.
+
+`--upload-screenshots` (visual or both mode) also uploads the screenshots. They are the raw,
+unredacted captures, so use it only where SecMan may store them. A PNG over 1 MiB is sent as
+a JPEG copy; if that is still too large, it is left out with a diagnostic.
+
+A snapshot over 500 findings or components, or over the 5 MiB budget, is cut: screenshots
+first, then the lowest severities. It is sent as `PARTIAL`, never complete, with the number
+of cut records. The local report keeps everything.
 
 ## Scanner-based integration
 
@@ -328,9 +403,11 @@ An already prepared delivery is never remapped on retry.
 
 `SECMAN_WEB_CHECK_OUTBOX` selects the private queue directory, defaulting to
 `~/.local/state/secman-web-check/delivery`. The POSIX queue uses stdlib SQLite, contains
-no credentials, and serializes senders with a file lock. Bounds: 1,000 records, 256 MiB
-of templates, 8 MiB per template. There is no automatic purge. Archive acknowledged
-queues deliberately; never discard pending records to make room.
+no credentials, and serializes senders with a file lock. Bounds: 1,000 undelivered records,
+256 MiB of their templates, 8 MiB per template. Once SecMan acknowledges a request, its
+content is cleared from the queue, and the remaining row is deleted after 30 days. Pending
+records are never discarded to make room. `delivery purge` (all, or `--delivery-id ID`)
+deletes quarantined records. Uploads of long target lists are sent in groups of 50.
 
 Timeouts, HTTP 429 and transient failures are retried with backoff; permanent errors
 remain blocked. Correct the problem before `--resume-blocked`. v1 rejects a delayed

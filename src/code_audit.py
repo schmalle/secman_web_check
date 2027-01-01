@@ -405,11 +405,13 @@ def build_audit_run_body(
     commit_sha: str | None = None,
     issue_urls: Mapping[str, str] | None = None,
     now: datetime | None = None,
+    typed_fields: bool = False,
 ) -> dict[str, Any]:
     """Build a non-resolving REST v1 snapshot; ``completeCoverage`` is always false."""
     if subject.scanner_id != scanner_id:
         raise SecmanIntegrationError("integration subject belongs to a different scanner")
     stamp = _timestamp((now or datetime.now(UTC)).astimezone(UTC))
+    findings = tuple(findings)
     bodies: list[dict[str, Any]] = [
         {
             "externalId": f.external_id,
@@ -433,6 +435,11 @@ def build_audit_run_body(
         for f in findings
     ]
     bodies.sort(key=lambda item: str(item["externalId"]))
+    if typed_fields:  # contract version 2; an older server would drop them silently
+        verdicts = {f.external_id: "CONFIRMED" if f.validated else "NEEDS_REVIEW" for f in findings}
+        for item in bodies:
+            item["validation"] = verdicts[str(item["externalId"])]
+            item["detectedBy"] = [ENGINE]
     if len(bodies) > 500:
         raise SecmanIntegrationError("integration run exceeds the 500-finding limit")
     body: dict[str, Any] = {

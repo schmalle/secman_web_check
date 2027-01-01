@@ -228,6 +228,33 @@ most `--crtsh-max-targets` (default 100) are scanned. See
 [SecMan integration](docs/SECMAN.md#direct-import-no-scanner-registration) and
 [Safety](docs/SAFETY.md#certificate-transparency-discovery).
 
+### Check every web asset SecMan knows, on a schedule
+
+```bash
+./scripts/scan-recurring.sh --env-file ~/.config/secman/pass.env     # Proton Pass
+./scripts/scan-recurring.sh --secret-id prod/secman/web-check        # AWS Secrets Manager
+```
+
+It asks SecMan for all assets with a URL, checks post-quantum TLS readiness and reports the
+result for each asset. Cron, systemd and launchd examples are in `examples/schedule/`. See
+[recurring checks](docs/SECMAN.md#recurring-checks-of-every-secman-web-asset).
+
+### Example scripts
+
+Each prints its usage with `--help`:
+
+| Script | Purpose |
+| --- | --- |
+| `examples/secman-assets.sh` | Check the web assets SecMan knows |
+| `examples/upload-report.sh` | Upload a saved JSON report |
+| `examples/audit-import.sh` | Import security-audit findings |
+| `examples/visual-redacted.sh` | Visual check with redacted crops |
+| `examples/crtsh-targets.sh` | Targets from Certificate Transparency |
+| `examples/compare-reports.sh` | Compare two reports |
+| `examples/history.sh` | Local MariaDB history |
+| `examples/queue-maintenance.sh` | Inspect, retry and purge the upload queue |
+| `examples/pqc-import.sh` | Import a server list for PQC readiness |
+
 Run the documented active probe allowlist:
 
 ```bash

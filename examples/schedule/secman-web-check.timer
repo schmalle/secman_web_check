@@ -1,0 +1,12 @@
+# /etc/systemd/system/secman-web-check.timer
+# systemctl daemon-reload && systemctl enable --now secman-web-check.timer
+[Unit]
+Description=Run the SecMan web asset check daily
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

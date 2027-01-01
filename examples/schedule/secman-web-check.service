@@ -1,0 +1,15 @@
+# /etc/systemd/system/secman-web-check.service   (replace paths and the user)
+[Unit]
+Description=SecMan recurring web asset check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=secman-scan
+# Proton Pass. For AWS use: --secret-id prod/secman/web-check --region eu-central-1
+ExecStart=/opt/secman_web_check/scripts/scan-recurring.sh --env-file /etc/secman-web-check/pass.env --exclude-hosts-file /etc/secman-web-check/exclude-hosts.txt
+# Exit 3: delivered, but some targets were partial or failed. SecMan shows which.
+# Skipped targets do not cause it.
+SuccessExitStatus=3
+TimeoutStartSec=12h

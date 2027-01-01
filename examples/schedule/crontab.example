@@ -1,0 +1,7 @@
+# crontab -e   (replace /opt/secman_web_check and the file or secret names)
+# Exit 3 means delivered, but some targets were partial or failed (skipped ones do not count).
+PATH=/usr/local/bin:/usr/bin:/bin
+# Proton Pass, daily 02:00
+0 2 * * * /opt/secman_web_check/scripts/scan-recurring.sh --env-file /etc/secman-web-check/pass.env --exclude-hosts-file /etc/secman-web-check/exclude-hosts.txt >>/var/log/secman-web-check.log 2>&1
+# AWS Secrets Manager instead:
+# 0 2 * * * /opt/secman_web_check/scripts/scan-recurring.sh --secret-id prod/secman/web-check --region eu-central-1 >>/var/log/secman-web-check.log 2>&1

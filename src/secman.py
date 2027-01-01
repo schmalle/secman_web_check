@@ -19,6 +19,15 @@ _TIMEOUT_SECONDS = 30.0
 DIRECT_MODES = ("security", "security-extended", "visual", "pqc")
 
 
+def _is_temporary(status: int) -> bool:
+    return status in {408, 429} or status >= 500
+
+
+def _retry_after(response: httpx.Response) -> float:
+    value = response.headers.get("Retry-After", "0")
+    return float(value) if value.isdigit() else 0
+
+
 def _system_ca_context() -> ssl.SSLContext:
     """Use the native OS trust store while retaining TLS and hostname verification."""
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -26,6 +35,10 @@ def _system_ca_context() -> ssl.SSLContext:
 
 class SecmanIntegrationError(DeliveryError):
     """Raised when the SecMan integration contract cannot be satisfied."""
+
+
+class LoginError(SecmanIntegrationError):
+    """No session could be opened; repeating it would count towards the account lockout."""
 
 
 class AmbiguousSubject(SecmanIntegrationError):
@@ -186,13 +199,17 @@ class IntegrationClient:
             )
         except httpx.HTTPError as error:
             self.close()
-            raise SecmanIntegrationError("SecMan login request failed", True) from error
+            raise LoginError("SecMan login request failed", True) from error
         if response.status_code not in {200, 204}:
             self.close()
-            raise SecmanIntegrationError(f"SecMan login failed with HTTP {response.status_code}")
+            raise LoginError(
+                f"SecMan login failed with HTTP {response.status_code}",
+                _is_temporary(response.status_code),
+                _retry_after(response),
+            )
         if not self._client.cookies.get("secman_auth"):
             self.close()
-            raise SecmanIntegrationError("SecMan login returned no session (MFA account?)")
+            raise LoginError("SecMan login returned no session (MFA account?)")
 
     def close(self) -> None:
         self._client.close()
@@ -206,18 +223,66 @@ class IntegrationClient:
     def capabilities(self) -> dict[str, Any] | None:
         """Server limits, or ``None`` when the server predates the capabilities endpoint."""
         if not self._capabilities_loaded:
-            try:
-                response = self._client.get("/api/integrations/v1/capabilities")
-            except httpx.HTTPError as error:
-                raise SecmanIntegrationError("SecMan capabilities request failed", True) from error
-            self._capabilities_loaded = True
+            response = self._get("/api/integrations/v1/capabilities", "capabilities")
+            # Only a missing endpoint means an old server. Any other failure must not
+            # silently turn into "old server", or new fields would be dropped for good.
             if response.status_code == 200:
                 try:
                     payload = response.json()
-                except ValueError:
-                    payload = None
+                except ValueError as error:
+                    raise SecmanIntegrationError(
+                        "SecMan capabilities returned invalid JSON", True
+                    ) from error
                 self._capabilities = payload if isinstance(payload, dict) else None
+            elif response.status_code != 404:
+                raise SecmanIntegrationError(
+                    f"http_{response.status_code}", _is_temporary(response.status_code)
+                )
+            self._capabilities_loaded = True
         return self._capabilities
+
+    def contract_version(self) -> int:
+        version = (self.capabilities() or {}).get("contractVersion")
+        return version if isinstance(version, int) else 1
+
+    def list_scan_targets(self, mode: str, *, size: int = 100) -> list[dict[str, Any]]:
+        """Web assets SecMan knows, visible to this user (contract version 2)."""
+        rows: list[dict[str, Any]] = []
+        page = 0
+        while True:
+            response = self._get(
+                "/api/integrations/v1/scan-targets",
+                "scan target discovery",
+                {"mode": mode, "page": page, "size": size},
+            )
+            if response.status_code != 200:
+                raise SecmanIntegrationError(
+                    f"SecMan scan target discovery failed with HTTP {response.status_code}"
+                )
+            try:
+                payload = response.json()
+                rows.extend(dict(row) for row in payload["content"])
+                total_pages = int(payload["totalPages"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise SecmanIntegrationError(
+                    "SecMan scan target discovery returned an invalid response"
+                ) from error
+            page += 1
+            if page >= total_pages:
+                return rows
+
+    def _get(
+        self, path: str, label: str, params: Mapping[str, str | int] | None = None
+    ) -> httpx.Response:
+        try:
+            response = self._client.get(path, params=dict(params) if params else None)
+            if response.status_code == 401 and self._credentials and not self._relogin_used:
+                self._relogin_used = True
+                self._authenticate()
+                response = self._client.get(path, params=dict(params) if params else None)
+        except httpx.HTTPError as error:
+            raise SecmanIntegrationError(f"SecMan {label} request failed", True) from error
+        return response
 
     def list_subjects(
         self, scanner_id: int, *, size: int = 100, use_cache: bool = False
@@ -284,10 +349,8 @@ class IntegrationClient:
         if response.status_code not in {200, 201}:
             raise SecmanIntegrationError(
                 f"http_{response.status_code}",
-                response.status_code in {408, 429} or response.status_code >= 500,
-                float(response.headers.get("Retry-After", "0"))
-                if response.headers.get("Retry-After", "0").isdigit()
-                else 0,
+                _is_temporary(response.status_code),
+                _retry_after(response),
             )
         try:
             payload = response.json()

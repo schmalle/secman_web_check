@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import socket
+import ssl
 import warnings
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 from sslyze import (  # type: ignore[attr-defined]
@@ -93,6 +96,33 @@ def _certificate_profile(leaf: Any) -> tuple[str | None, str | None]:
     else:
         label = type(key).__name__
     return label, signature
+
+
+def _peer_certificate(sock: socket.socket, server_name: str | None) -> bytes | None:
+    """Leaf certificate of one ordinary TLS handshake; no application data is sent.
+
+    Verification is off on purpose: this only inventories the certificate, including
+    expired or self-signed ones, and the connection is closed right after.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    # A memory BIO keeps the socket object, whose close() releases the traffic lease.
+    tls = context.wrap_bio(incoming, outgoing, server_hostname=server_name)
+    for _ in range(64):
+        try:
+            tls.do_handshake()
+            return tls.getpeercert(binary_form=True)
+        except ssl.SSLWantReadError:
+            pending = outgoing.read()
+            if pending:
+                sock.sendall(pending)
+            received = sock.recv(16_384)
+            if not received:
+                return None
+            incoming.write(received)
+    return None
 
 
 def pqc_findings(target: NormalizedTarget, pqc: PqcObservation | None) -> tuple[Finding, ...]:
@@ -231,7 +261,33 @@ class TlsScanner:
         """Run only the post-quantum key-exchange probe, without the SSLyze inventory."""
         addresses = resolve_allowed(target, AddressPolicy.from_config(self.config))
         connector = pinned_connector(target, self.config, self.traffic)
-        return self._probe_pqc(target, addresses[0], connector)
+        pqc = self._probe_pqc(target, addresses[0], connector)
+        if pqc.status is PqcStatus.INCONCLUSIVE:
+            return pqc
+        return self._with_certificate(target, pqc, connector)
+
+    def _with_certificate(
+        self, target: NormalizedTarget, pqc: PqcObservation, connector: PinnedConnector
+    ) -> PqcObservation:
+        try:
+            ipaddress.ip_address(target.host.strip("[]"))
+            server_name = None
+        except ValueError:
+            server_name = target.host
+        try:
+            sock = connector(
+                target.host, pqc.ip, target.port or 443, self.config.connect_timeout_seconds
+            )
+            try:
+                encoded = _peer_certificate(sock, server_name)
+            finally:
+                sock.close()
+            if not encoded:
+                return pqc
+            key, signature = _certificate_profile(x509.load_der_x509_certificate(encoded))
+        except (OSError, ValueError):  # ssl errors are OSError; the readiness verdict stands
+            return pqc
+        return replace(pqc, certificate_key=key, certificate_signature=signature)
 
     def _probe_pqc(
         self, target: NormalizedTarget, ip: str, connector: PinnedConnector

@@ -1,3 +1,4 @@
+import socket
 from datetime import UTC, datetime
 
 import pytest
@@ -531,6 +532,15 @@ def test_pqc_only_scan_rejects_plain_http_and_denied_addresses():
     )
     assert denied.status is TargetStatus.FAILED
     assert denied.errors == ("Post-quantum TLS probe failed or target address was denied",)
+
+    class Unresolved:
+        def probe_readiness(self, _target):
+            raise socket.gaierror("no such host")
+
+    unresolved = scan_pqc_target(
+        normalize_target("https://example.com/"), ScannerConfig(), tls_scanner=Unresolved()
+    )
+    assert unresolved.errors == ("Target hostname did not resolve in DNS",)
 
 
 def test_pqc_only_batch_uses_the_pqc_worker_and_profile(monkeypatch):

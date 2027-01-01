@@ -6,6 +6,8 @@ import hashlib
 import importlib.metadata
 import json
 import os
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +16,12 @@ from .secman import (
     DIRECT_MODES,
     IntegrationClient,
     IntegrationSubject,
+    LoginError,
     match_subject,
     pqc_endpoint,
     validate_base_url,
 )
+from .wire import CHUNK_SIZE, attach, finding_fields, fit, strip_to_v1
 
 
 def _scanner_version() -> str:
@@ -62,6 +66,7 @@ def _target_body(
     """Common snapshot fields shared by scanner-bound and direct uploads."""
     approved_hash, manifest_hash = _document_hashes(document)
     exposure = target.get("exposure")
+    executions = target.get("coverage", {}).get("executions") or []
     eligible = (
         allow_resolution
         and mode == "security"
@@ -70,6 +75,8 @@ def _target_body(
         and len(approved_hash) == 64
         and document.get("profileHash") == approved_hash == manifest_hash
         and not target.get("coverage", {}).get("queryInput")
+        # Part of the site was left out on request, so absent findings prove nothing.
+        and not any(e.get("check_id") == "redirect:excluded-host" for e in executions)
         and exposure is not None
         and exposure.get("httpStatus") == 200
         and exposure.get("redirectCount") == 0
@@ -107,13 +114,9 @@ def _target_body(
         "engine",
         "model",
     )
-    findings = [{key: f.get(key) for key in fields} for f in target["findings"]]
-    if target["status"] == "FAILED":
+    findings = [{key: f.get(key) for key in fields} | finding_fields(f) for f in target["findings"]]
+    if target["status"] in {"FAILED", "SKIPPED"}:
         findings = []
-    if len(findings) > 500 or len(target.get("components", [])) > 500:
-        raise ValueError("Snapshot exceeds the 500-record limit; retain the local report")
-    if len({f["externalId"] for f in findings}) != len(findings):
-        raise ValueError("Duplicate finding identities")
     body: dict[str, Any] = {
         "status": target["status"],
         "completeCoverage": bool(eligible and target["complete"] is True),
@@ -156,13 +159,18 @@ def _pqc_wire(target: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def templates(
-    document: dict[str, Any], scanner: int, mode: str, *, allow_resolution: bool = False
+    document: dict[str, Any],
+    scanner: int,
+    mode: str,
+    *,
+    allow_resolution: bool = False,
+    screenshots: Sequence[Path | None] = (),
 ) -> list[dict[str, Any]]:
     if document.get("schemaVersion") != "1.3" or scanner <= 0:
         raise ValueError("Expected web report schema 1.3 and a positive scanner ID")
     _check_document(document)
     result = []
-    for target in document["targets"]:
+    for index, target in enumerate(document["targets"]):
         body = {
             "scannerId": scanner,
             **_target_body(document, target, mode, allow_resolution=allow_resolution),
@@ -170,8 +178,8 @@ def templates(
         pqc = _pqc_wire(target)
         if pqc is not None and mode != "visual":
             body["pqc"] = pqc
-        if len(canonical(body).encode()) > 5 * 1024 * 1024:
-            raise ValueError("Snapshot exceeds evidence budget; retain the local report")
+        attach(body, target, screenshots[index] if index < len(screenshots) else None)
+        fit(body)
         result.append(
             {
                 "scannerId": scanner,
@@ -186,14 +194,18 @@ def templates(
 
 
 def direct_templates(
-    document: dict[str, Any], mode: str, *, allow_resolution: bool = False
+    document: dict[str, Any],
+    mode: str,
+    *,
+    allow_resolution: bool = False,
+    screenshots: Sequence[Path | None] = (),
 ) -> list[dict[str, Any]]:
     """Scanner-less records for ``POST /direct-runs``; the body is complete and immutable."""
     if mode not in DIRECT_MODES:
         raise ValueError(f"Unsupported direct mode: {mode}")
     _check_document(document)
     result = []
-    for target in document["targets"]:
+    for index, target in enumerate(document["targets"]):
         common = _target_body(
             document, target, mode, allow_resolution=allow_resolution and mode != "pqc"
         )
@@ -222,13 +234,31 @@ def direct_templates(
         }
         if target.get("owner"):
             body["owner"] = target["owner"]
-        body["runKey"] = (
-            "secman-web-check-direct-v1:" + hashlib.sha256(canonical(body).encode()).hexdigest()
-        )
-        if len(canonical(body).encode()) > 5 * 1024 * 1024:
-            raise ValueError("Snapshot exceeds evidence budget; retain the local report")
+        # A scanner-bound target carries both IDs and keeps being resolved by host name.
+        if target.get("secmanAssetId") and not target.get("secmanSubjectId"):
+            body["assetId"] = target["secmanAssetId"]
+        attach(body, target, screenshots[index] if index < len(screenshots) else None)
+        fit(body)
+        body["runKey"] = _direct_run_key(body)
         result.append({"kind": "direct", "mode": mode, "body": body, "url": target["url"]})
     return result
+
+
+def _direct_run_key(body: dict[str, Any]) -> str:
+    content = {key: value for key, value in body.items() if key != "runKey"}
+    return "secman-web-check-direct-v1:" + hashlib.sha256(canonical(content).encode()).hexdigest()
+
+
+def _negotiate(client: IntegrationClient, body: dict[str, Any]) -> dict[str, Any]:
+    """Leave out contract 2 fields for a server that would silently drop them."""
+    limits = client.capabilities()
+    version = (limits or {}).get("contractVersion")
+    if isinstance(version, int) and version >= 2:
+        return body
+    if "assetId" in body:
+        # Dropping the ID could make an old server create a duplicate asset.
+        raise DeliveryError("contract_version_2_required")
+    return strip_to_v1(body)
 
 
 def _check_capabilities(client: IntegrationClient, body: dict[str, Any]) -> None:
@@ -250,7 +280,9 @@ def _check_capabilities(client: IntegrationClient, body: dict[str, Any]) -> None
 
 def prepare(client: IntegrationClient, item: dict[str, Any]) -> dict[str, Any]:
     if item.get("kind") == "direct":
-        body = dict(item["body"])
+        body = _negotiate(client, dict(item["body"]))
+        if body != item["body"]:
+            body["runKey"] = _direct_run_key(body)
         _check_capabilities(client, body)
         return body
     subjects = client.list_subjects(item["scannerId"], use_cache=True)
@@ -278,7 +310,7 @@ def prepare(client: IntegrationClient, item: dict[str, Any]) -> dict[str, Any]:
         )
         if subject is None:
             raise DeliveryError("subject_not_found")
-    body = dict(item["body"], subjectId=subject.id)
+    body = _negotiate(client, dict(item["body"], subjectId=subject.id))
     body["runKey"] = "secman-web-check-v1:" + hashlib.sha256(canonical(body).encode()).hexdigest()
     _check_capabilities(client, body)
     return body
@@ -312,25 +344,91 @@ def enqueue_direct(
         queue.close()
 
 
-def synchronize(queue: Outbox, factory: Any, *, resume: bool = False) -> list[dict[str, Any]]:
+@dataclass(slots=True)
+class LoginState:
+    """The first login failure; no further attempt is made while it is set."""
+
+    error: DeliveryError | None = None
+
+
+def deliver(
+    records: list[dict[str, Any]],
+    factory: Any,
+    *,
+    deferred: bool = False,
+    supersede: bool = False,
+    login: LoginState | None = None,
+) -> list[str]:
+    """Queue and send in chunks; return the states of the records not delivered.
+
+    Delivered rows do not count against the queue limits, so sending between chunks
+    keeps long target lists from filling the queue.
+    """
+    url = destination()
+    queue = Outbox(queue_path())
+    login = login or LoginState()
+    try:
+        keys: list[str] = []
+        for start in range(0, len(records), CHUNK_SIZE):
+            chunk: list[str] = []
+            for item in records[start : start + CHUNK_SIZE]:
+                chunk.append(queue.enqueue(url, item, supersede=supersede))
+            keys.extend(chunk)
+            if not deferred:
+                synchronize(queue, factory, login=login)
+        states = queue.states(keys)
+        left = [states.get(key, "pending") for key in keys]
+        return [] if deferred else [state for state in left if state != "delivered"]
+    finally:
+        queue.close()
+
+
+def synchronize(
+    queue: Outbox, factory: Any, *, resume: bool = False, login: LoginState | None = None
+) -> list[dict[str, Any]]:
     from contextlib import ExitStack
 
+    state = login or LoginState()
     with ExitStack() as stack:
         client: IntegrationClient | None = None
 
         def active() -> IntegrationClient:
             nonlocal client
+            if state.error is not None:
+                raise state.error
             if client is None:
-                client = stack.enter_context(factory())
+                try:
+                    client = stack.enter_context(factory())
+                except DeliveryError as error:
+                    state.error = error
+                    raise
             return client
+
+        def remembering(
+            call: Callable[[dict[str, Any]], dict[str, Any]],
+        ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+            def guarded(value: dict[str, Any]) -> dict[str, Any]:
+                try:
+                    return call(value)
+                except LoginError as error:  # the one renewal of an expired session failed
+                    state.error = error
+                    raise
+
+            return guarded
+
+        def send(body: dict[str, Any]) -> dict[str, Any]:
+            if "targetUrl" not in body:
+                return active().submit_run(body)
+            # A payload stored earlier: the server may have been rolled back since.
+            if "assetId" in body and active().contract_version() < 2:
+                raise DeliveryError(
+                    "kept: assetId needs SecMan integration contract version 2", True
+                )
+            return active().submit_direct_run(body)
 
         return queue.retry(
             destination(),
-            lambda item: prepare(active(), item),
-            lambda body: (
-                active().submit_direct_run(body)
-                if "targetUrl" in body
-                else active().submit_run(body)
-            ),
+            remembering(lambda item: prepare(active(), item)),
+            remembering(send),
             resume=resume,
         )

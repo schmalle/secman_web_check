@@ -47,6 +47,17 @@ SecMan environment variables:
   `--push-to-secman`); no scanner IDs are needed and the account needs the SecMan `ADMIN` or
   `VULN` role. See [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
 
+Recurring scan (`scripts/scan-recurring.sh`):
+
+- `SECMAN_WEB_CHECK_PASS_ENV_FILE` or `SECMAN_WEB_CHECK_AWS_SECRET_ID`
+  (with `SECMAN_WEB_CHECK_AWS_REGION`): the credential source when no option is given.
+- `SECMAN_WEB_CHECK_OUTPUT_DIR`: report directory, default
+  `~/.local/state/secman-web-check/recurring`.
+- `SECMAN_WEB_CHECK_LOCK`: lock file, default
+  `~/.local/state/secman-web-check/recurring.lock`.
+- `SECMAN_WEB_CHECK_OUTBOX`: upload queue directory, default
+  `~/.local/state/secman-web-check/delivery`.
+
 Visual analysis environment variables:
 
 - `SECMAN_VISION_API_KEY`: required unless `--visual-no-ai` is selected.

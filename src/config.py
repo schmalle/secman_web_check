@@ -5,11 +5,23 @@ from __future__ import annotations
 import math
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 _PREFIX = "SECMAN_WEB_CHECK_"
+
+
+@dataclass(frozen=True, slots=True)
+class Exclusions:
+    """Hosts the operator never wants contacted: exact names and ``.suffix`` entries."""
+
+    hosts: frozenset[str] = frozenset()
+    suffixes: tuple[str, ...] = ()
+
+    def excludes(self, host: str) -> bool:
+        host = host.rstrip(".")
+        return host in self.hosts or host.endswith(self.suffixes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +43,8 @@ class ScannerConfig:
     max_operations: int = 500_000
     max_provider_calls: int = 50
     tls_vulnerabilities: bool = False
+    # Set from --exclude-hosts-file only; not a configuration file or environment key.
+    exclusions: Exclusions = field(default_factory=Exclusions)
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -112,7 +126,7 @@ def load_config(
     **overrides: object,
 ) -> ScannerConfig:
     """Load configuration, preferring explicit CLI values over environment and TOML."""
-    names = {item.name for item in fields(ScannerConfig)}
+    names = {item.name for item in fields(ScannerConfig)} - {"exclusions"}
     values = _toml_values(config_path)
     unknown_toml = set(values) - names
     unknown_overrides = set(overrides) - names

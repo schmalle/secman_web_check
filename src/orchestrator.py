@@ -5,7 +5,8 @@ from __future__ import annotations
 import multiprocessing
 import os
 import signal
-from collections.abc import Callable
+import socket
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -38,6 +39,7 @@ from .http import (
     BrowserRedirectDenied,
     CollectionError,
     HttpCollector,
+    HttpResponseEvidence,
     RequestBudget,
     UnresolvedHostError,
 )
@@ -84,6 +86,22 @@ def _security_txt_target(target: NormalizedTarget) -> NormalizedTarget:
     if target.port is not None:
         authority = f"{authority}:{target.port}"
     return normalize_target(f"{target.scheme}://{authority}/.well-known/security.txt")
+
+
+def _excluded_skips(
+    url: str, responses: Iterable[HttpResponseEvidence | None]
+) -> list[CheckExecution]:
+    """Redirects left unfollowed on the operator's request: skipped, not failed."""
+    hosts = dict.fromkeys(r.excluded_redirect for r in responses if r and r.excluded_redirect)
+    return [
+        CheckExecution(
+            "redirect:excluded-host",
+            url,
+            "skipped",
+            reason=f"Redirect to excluded host {host} was not followed",
+        )
+        for host in hosts
+    ]
 
 
 def scan_target(
@@ -168,6 +186,9 @@ def scan_target(
             errors.append("security.txt exceeded the configured limit")
     except (AddressDenied, CollectionError):
         errors.append("security.txt collection failed")
+    skips = _excluded_skips(target.url, (*responses, security_txt))
+    if security_txt is not None and security_txt.excluded_redirect:
+        security_txt = None
 
     context = CheckContext(response=response, security_txt=security_txt)
     browser_http = None
@@ -194,7 +215,7 @@ def scan_target(
     findings = list(check_redirects(responses))
     checked, initial_executions = evaluate_passive(context)
     findings.extend(checked)
-    executions = list(initial_executions)
+    executions = [*initial_executions, *skips]
     stages = []
     optional_scope_allowed = origin(target.url) == origin(effective_target.url)
     if not optional_scope_allowed and (
@@ -405,6 +426,7 @@ def scan_target(
     if crawl_options is not None:
         discovered = crawl(response, http, crawl_options)
         errors.extend(discovered.errors)
+        executions.extend(_excluded_skips(target.url, discovered.pages[1:]))
         coverage = CoverageSummary(
             pages_scanned=len(discovered.pages),
             pages_discovered=discovered.discovered,
@@ -592,12 +614,17 @@ def scan_pqc_target(
     tls = tls_scanner if tls_scanner is not None else TlsScanner(config, traffic=traffic)
     try:
         pqc = tls.probe_readiness(target)
-    except (OSError, RuntimeError, ValueError):  # AddressDenied is a ValueError
+    except (OSError, RuntimeError, ValueError) as error:  # AddressDenied is a ValueError
+        unresolved = isinstance(error, socket.gaierror)
         return TargetResult(
             target=target,
             status=TargetStatus.FAILED,
             coverage=CoverageSummary(executions=pqc_executions(target, None, ())),
-            errors=("Post-quantum TLS probe failed or target address was denied",),
+            errors=(
+                "Target hostname did not resolve in DNS"
+                if unresolved
+                else "Post-quantum TLS probe failed or target address was denied",
+            ),
             complete=False,
             started_at=started,
             completed_at=datetime.now(UTC),

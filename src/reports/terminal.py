@@ -23,9 +23,11 @@ def render_summary(run: ScanRun, console: Console | None = None) -> None:
     """Aggregate counts only: no per-target blocks, so it stays short for long lists."""
     output = console if console is not None else Console()
     output.print(f"[bold]Scan summary[/bold] {run.run_id} ({run.profile})")
-    statuses = {status: 0 for status in TargetStatus}
+    statuses: dict[TargetStatus, int] = {
+        status: 0 for status in TargetStatus if status is not TargetStatus.SKIPPED
+    }
     for target in run.targets:
-        statuses[target.status] += 1
+        statuses[target.status] = statuses.get(target.status, 0) + 1
     output.print(
         f"Targets: {len(run.targets)} · "
         + " · ".join(f"{status.value.lower()} {count}" for status, count in statuses.items())

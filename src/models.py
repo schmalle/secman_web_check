@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from .targets import NormalizedTarget
@@ -24,6 +25,11 @@ class TargetStatus(StrEnum):
     SUCCESS = "SUCCESS"
     PARTIAL = "PARTIAL"
     FAILED = "FAILED"
+    SKIPPED = "SKIPPED"  # not contacted: refused address or nothing to check
+
+
+# Statuses that mean a target should have been checked but was not, or only partly.
+INCOMPLETE_STATUSES = frozenset({TargetStatus.PARTIAL, TargetStatus.FAILED})
 
 
 class ComponentCategory(StrEnum):
@@ -346,6 +352,8 @@ class TargetResult:
     browser_http: BrowserHttpObservation | None = None
     browser_navigation_hops: tuple[str, ...] = ()
     pqc: PqcObservation | None = None
+    # Local capture for an explicit screenshot upload; not part of any report.
+    screenshot_path: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "started_at", _utc(self.started_at))

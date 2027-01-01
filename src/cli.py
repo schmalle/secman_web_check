@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -27,14 +27,27 @@ from . import crtsh
 from .agent import AgentOptions
 from .api_inventory import openapi_inventory
 from .browser_discovery import BrowserDiscoveryOptions
-from .config import load_config
+from .config import Exclusions, load_config
 from .crawler import CrawlOptions, allowed_origin, openapi_get_paths
 from .evaluation import evaluate
 from .external_profile import load_external_profile
 from .external_scanners import SUPPORTED_SCANNERS
 from .intelligence import load_snapshot, update_snapshot
-from .models import ScanRun, Severity, TargetResult, TargetStatus, public_url
+from .models import (
+    INCOMPLETE_STATUSES,
+    ScanRun,
+    Severity,
+    TargetResult,
+    TargetStatus,
+    public_url,
+)
 from .orchestrator import scan_all
+from .recurring import (
+    AssetTargets,
+    asset_targets,
+    load_exclusions,
+    split_skipped,
+)
 from .reports import (
     render_summary,
     render_terminal,
@@ -65,6 +78,7 @@ from .targets import (
 )
 from .traffic import traffic_run
 from .visual import VisualOptions, merge_runs, scan_visual_all
+from .wire import CHUNK_SIZE
 
 app = typer.Typer(
     name="secman-web-check",
@@ -98,6 +112,7 @@ _STATUS_STYLES = {
     TargetStatus.SUCCESS: "green",
     TargetStatus.PARTIAL: "yellow",
     TargetStatus.FAILED: "red",
+    TargetStatus.SKIPPED: "dim",
 }
 
 
@@ -196,29 +211,61 @@ def _push_to_secman(
     mode: str,
     terminal_coverage: bool = True,
     deferred: bool = False,
+    screenshots: bool = False,
 ) -> None:
-    from .delivery import enqueue, queue_path, synchronize
-    from .integration_outbox import Outbox
+    from .delivery import templates
     from .reports.json_report import run_document
 
-    keys = enqueue(
+    records = templates(
         run_document(run),
         scanner_id,
         mode if not active else "security-extended",
         allow_resolution=terminal_coverage and not active,
+        screenshots=[t.screenshot_path for t in run.targets] if screenshots else (),
+    )
+    _send(records, deferred=deferred)
+
+
+class _Undelivered(SecmanIntegrationError):
+    def __init__(self, unreachable: bool) -> None:
+        super().__init__("SecMan delivery pending or blocked; inspect delivery status")
+        self.unreachable = unreachable  # no login, or every record failed in a retryable way
+
+
+def _send(records: list[dict[str, Any]], *, deferred: bool, supersede: bool = False) -> None:
+    from .delivery import LoginState, deliver
+
+    truncated = sum(
+        "truncatedFindings" in record["body"].get("diagnostics", {})
+        or "truncatedComponents" in record["body"].get("diagnostics", {})
+        for record in records
+    )
+    if truncated:
+        error_console.print(
+            f"[yellow]{truncated} snapshot(s) cut to the server limits[/yellow]; "
+            "the local report is complete"
+        )
+    unscreened = sum(
+        any(
+            error.startswith("Screenshot")
+            for error in record["body"].get("diagnostics", {}).get("errors", [])
+        )
+        for record in records
+    )
+    if unscreened:
+        error_console.print(
+            f"[yellow]{unscreened} screenshot(s) left out[/yellow]; findings are still uploaded"
+        )
+    login = LoginState()
+    undelivered = deliver(
+        records, _integration_client, deferred=deferred, supersede=supersede, login=login
     )
     if deferred:
         error_console.print("SecMan delivery queued; use delivery status/retry to synchronize.")
-        return
-    queue = Outbox(queue_path())
-    try:
-        rows = synchronize(queue, _integration_client)
-        if any(row["state"] != "delivered" for row in rows if row["id"] in keys):
-            raise SecmanIntegrationError(
-                "SecMan delivery pending or blocked; inspect delivery status"
-            )
-    finally:
-        queue.close()
+    elif undelivered:
+        if login.error is not None:
+            error_console.print(f"[red]{escape(str(login.error))}[/red]")
+        raise _Undelivered(login.error is not None or undelivered == ["pending"] * len(records))
 
 
 def _targets_from_crtsh(
@@ -260,26 +307,52 @@ def _targets_from_crtsh(
 
 
 def _push_direct_to_secman(
-    run: ScanRun, mode: str, *, allow_resolution: bool, deferred: bool = False
-) -> None:
-    from .delivery import destination, enqueue_direct, queue_path, synchronize
-    from .integration_outbox import Outbox
+    run: ScanRun,
+    mode: str,
+    *,
+    allow_resolution: bool,
+    deferred: bool = False,
+    screenshots: bool = False,
+    supersede: bool = False,
+) -> int:
+    """Upload one snapshot per target; return how many are PARTIAL or FAILED."""
+    from .delivery import destination, direct_templates
     from .reports.json_report import run_document
 
     destination()
-    keys = enqueue_direct(run_document(run), mode, allow_resolution=allow_resolution)
-    if deferred:
-        error_console.print("SecMan delivery queued; use delivery status/retry to synchronize.")
-        return
-    queue = Outbox(queue_path())
-    try:
-        rows = synchronize(queue, _integration_client)
-        if any(row["state"] != "delivered" for row in rows if row["id"] in keys):
+    records = direct_templates(
+        run_document(run),
+        mode,
+        allow_resolution=allow_resolution,
+        screenshots=[t.screenshot_path for t in run.targets] if screenshots else (),
+    )
+    _send(records, deferred=deferred, supersede=supersede)
+    return sum(record["body"]["status"] in INCOMPLETE_STATUSES for record in records)
+
+
+def _asset_mode_targets(mode: str, exclude_file: Path | None) -> AssetTargets:
+    exclusions = load_exclusions(exclude_file) if exclude_file else Exclusions()
+    with _integration_client() as client:
+        version = client.contract_version()
+        if version < 2:
             raise SecmanIntegrationError(
-                "SecMan delivery pending or blocked; inspect delivery status"
+                "--targets-from-secman-assets needs SecMan integration contract version 2, "
+                f"but this server reports version {version}. Upgrade the SecMan backend first."
             )
-    finally:
-        queue.close()
+        found = asset_targets(client.list_scan_targets(mode), exclusions, tls_only=mode == "pqc")
+    error_console.print(
+        f"SecMan assets: {len(found.targets)} to scan, {found.excluded} excluded, "
+        f"{len(found.invalid)} with an unusable URL"
+    )
+    hosts = dict(found.unreadable_hosts)
+    for asset_id in found.invalid:
+        reason = (
+            f"host {escape(hosts[asset_id])} cannot be read by SecMan"
+            if asset_id in hosts
+            else "has no usable URL"
+        )
+        error_console.print(f"[yellow]Skipped[/yellow]: asset {asset_id} {reason}")
+    return found
 
 
 def _reviewed_snapshot(original: ScanRun, reviewed: ScanRun) -> ScanRun:
@@ -335,6 +408,15 @@ def _scanner_id(mode: str, *, combined: bool) -> int:
     return scanner_id
 
 
+@dataclass(frozen=True, slots=True)
+class _Outcome:
+    run: ScanRun
+    failed: bool  # operational failure: exit 2
+    unchecked: bool
+    findings: bool  # at or above --fail-on
+    stop: bool
+
+
 _SCAN_EPILOG = """
 [bold]Saving results to SecMan[/bold] (off by default; HTTPS only, TLS always verified)
 
@@ -373,6 +455,12 @@ SECMAN_USERNAME + SECMAN_PASSWORD. Secrets are never CLI options: argv is visibl
       --push-to-secman --secman-direct
     (sends only the domain to crt.sh; names must resolve and pass the network policy;
      at most --crtsh-max-targets, default 100)
+
+  Check every web asset SecMan knows (contract version 2; see scripts/scan-recurring.sh):
+    secman-web-check scan --targets-from-secman-assets --pqc-only \\
+      --push-to-secman --secman-direct --fail-on none
+    (exit 3: everything delivered, some targets partial or failed; 2: operational failure;
+     skipped targets are counted but do not change the exit code)
 
   Upload an existing report:  secman-web-check delivery upload --help
   Full guide: docs/SECMAN.md
@@ -421,6 +509,29 @@ def scan(
             help="Keep at most this many discovered names (sorted alphabetically; 1-1000).",
         ),
     ] = crtsh.DEFAULT_MAX_TARGETS,
+    targets_from_secman_assets: Annotated[
+        bool,
+        typer.Option(
+            "--targets-from-secman-assets",
+            help="Scan every web asset SecMan knows and report by asset ID. Needs "
+            "--push-to-secman --secman-direct and a server with contract version 2.",
+        ),
+    ] = False,
+    exclude_hosts_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--exclude-hosts-file",
+            help="With --targets-from-secman-assets: one host or *.suffix per line to leave out.",
+        ),
+    ] = None,
+    upload_screenshots: Annotated[
+        bool,
+        typer.Option(
+            "--upload-screenshots",
+            help="With --push-to-secman and a visual scan: also upload the raw screenshots "
+            "(unredacted).",
+        ),
+    ] = False,
     strict: Annotated[
         bool,
         typer.Option(
@@ -674,6 +785,18 @@ def scan(
     ] = "high",
 ) -> None:
     """Scan one target or a target file and produce normalized reports."""
+    if targets_from_secman_assets:
+        if any((target, targets_file, targets_csv, targets_from_secman, targets_from_crtsh)):
+            raise typer.BadParameter(
+                "--targets-from-secman-assets cannot be combined with another target input"
+            )
+        if not (push_to_secman and secman_direct) or defer_secman:
+            raise typer.BadParameter(
+                "--targets-from-secman-assets needs --push-to-secman --secman-direct "
+                "without --defer-secman"
+            )
+    elif exclude_hosts_file is not None:
+        raise typer.BadParameter("--exclude-hosts-file requires --targets-from-secman-assets")
     if targets_from_crtsh is not None and (
         target is not None
         or targets_file is not None
@@ -692,13 +815,14 @@ def scan(
                 targets_csv is not None,
                 targets_from_secman,
                 targets_from_crtsh is not None,
+                targets_from_secman_assets,
             )
         )
         != 1
     ):
         raise typer.BadParameter(
             "provide exactly one target, --targets-file, --targets-csv, "
-            "--targets-from-secman, or --targets-from-crtsh"
+            "--targets-from-secman, --targets-from-crtsh, or --targets-from-secman-assets"
         )
     if defer_secman and not push_to_secman:
         raise typer.BadParameter("--defer-secman requires --push-to-secman")
@@ -712,6 +836,10 @@ def scan(
     scan_mode = scan_mode.lower()
     if scan_mode not in {"security", "visual", "both"}:
         raise typer.BadParameter("--scan-mode must be security, visual, or both")
+    if upload_screenshots and (not push_to_secman or scan_mode == "security"):
+        raise typer.BadParameter(
+            "--upload-screenshots requires --push-to-secman and --scan-mode visual or both"
+        )
     selected_scanners = tuple(name.lower() for name in (external_scanner or ()))
     unknown_scanners = set(selected_scanners) - SUPPORTED_SCANNERS
     if unknown_scanners:
@@ -878,6 +1006,17 @@ def scan(
             )
             error_console.print("[dim]Fetching authorized subjects from SecMan…[/dim]")
             targets = _targets_from_secman(_scanner_id(source_mode, combined=scan_mode == "both"))
+        elif targets_from_secman_assets:
+            if pqc_only:
+                asset_mode = "pqc"
+            elif scan_mode == "visual":
+                asset_mode = "visual"
+            else:
+                asset_mode = "security-extended" if extended else "security"
+            asset_list = _asset_mode_targets(asset_mode, exclude_hosts_file)
+            targets = asset_list.targets
+            # Targets are already filtered; this also covers redirects and follow-up requests.
+            scan_config = replace(scan_config, exclusions=asset_list.exclusions)
         elif targets_from_crtsh is not None:
             targets = _targets_from_crtsh(
                 targets_from_crtsh, crtsh_max_targets, AddressPolicy.from_config(scan_config)
@@ -897,7 +1036,10 @@ def scan(
     ) as error:
         raise typer.BadParameter(str(error)) from error
     if not targets:
-        raise typer.BadParameter("no usable targets were supplied")
+        if not targets_from_secman_assets:
+            raise typer.BadParameter("no usable targets were supplied")
+        error_console.print(f"Nothing to scan. Skipped targets: {len(asset_list.invalid)}")
+        raise typer.Exit(0)
     if selected_scanners and any(
         item.url != public_url(item.url) or urlsplit(item.url).path != "/" for item in targets
     ):
@@ -916,192 +1058,246 @@ def scan(
                 base_url=os.environ.get("SECMAN_VISION_BASE_URL", "https://openrouter.ai/api/v1"),
                 allowed_origins=frozenset(allowed_origin(value) for value in allowed_origins or ()),
                 redacted_crops=visual_redacted_crops,
+                jpeg_copy=upload_screenshots,
             )
         except ValueError as error:
             raise typer.BadParameter(str(error)) from error
 
-    with traffic_run(scan_config) as traffic:
-        security_run: ScanRun | None = None
-        if scan_mode in {"security", "both"}:
-            # Redirect destinations have no SecMan subject, so subject-bound runs skip them.
-            follow_redirects = not (push_to_secman or targets_from_secman)
-            security_progress = _ScanProgress(
-                "Post-quantum TLS scan" if pqc_only else "Security scan",
-                len(targets),
-                f"concurrency {scan_config.concurrency}, "
-                + (
-                    "readiness probe only"
-                    if pqc_only
-                    else f"{'active' if scan_config.active else 'passive'} mode"
-                ),
-                quiet=summary,
-            )
-            try:
-                if pqc_only:
-                    security_run = scan_all(
-                        targets,
-                        scan_config,
-                        progress=security_progress,
-                        traffic=traffic,
-                        pqc_only=True,
-                    )
-                elif (
-                    browser_options is not None
-                    or snapshot is not None
-                    or dirbuster
-                    or selected_scanners
-                    or javascript_inventory
-                    or crawl_options is not None
-                    or agent_options is not None
-                ):
-                    security_run = scan_all(
-                        targets,
-                        scan_config,
-                        progress=security_progress,
-                        dirbuster=dirbuster,
-                        external_scanners=selected_scanners,
-                        external_profile=reviewed_profile,
-                        crawl_options=crawl_options,
-                        agent_options=agent_options,
-                        javascript=javascript_inventory,
-                        script_origins=frozenset(
-                            allowed_origin(value) for value in allowed_origins or ()
-                        ),
-                        traffic=traffic,
-                        browser_options=browser_options,
-                        api_operations=declared_operations,
-                        advisory_snapshot=snapshot,
-                        follow_external_redirects=follow_redirects,
-                    )
-                else:
-                    security_run = scan_all(
-                        targets,
-                        scan_config,
-                        progress=security_progress,
-                        traffic=traffic,
-                        follow_external_redirects=follow_redirects,
-                    )
-            finally:
-                security_progress.close()
-        visual_run: ScanRun | None = None
-        if visual_options is not None:
-            visual_progress = _ScanProgress(
-                "Visual scan",
-                len(targets),
-                f"concurrency {scan_config.concurrency}, "
-                f"vision analysis {'on' if visual_options.analyze else 'off'}",
-                quiet=summary,
-            )
-            try:
-                visual_run = scan_visual_all(
-                    targets, scan_config, visual_options, progress=visual_progress, traffic=traffic
+    def execute(
+        batch: tuple[NormalizedTarget, ...], offset: int, refused: tuple[TargetResult, ...]
+    ) -> _Outcome:
+        with traffic_run(scan_config) as traffic:
+            security_run: ScanRun | None = None
+            if scan_mode in {"security", "both"}:
+                # Redirect destinations have no SecMan subject, so subject-bound runs skip them.
+                follow_redirects = not (push_to_secman or targets_from_secman)
+                security_progress = _ScanProgress(
+                    "Post-quantum TLS scan" if pqc_only else "Security scan",
+                    len(batch),
+                    f"concurrency {scan_config.concurrency}, "
+                    + (
+                        "readiness probe only"
+                        if pqc_only
+                        else f"{'active' if scan_config.active else 'passive'} mode"
+                    ),
+                    quiet=summary,
                 )
-            except (OSError, RuntimeError, ValueError) as error:
-                error_console.print(f"[red]Operational error:[/red] {error}")
-                raise typer.Exit(2) from error
-            finally:
-                visual_progress.close()
-        run: ScanRun | None
-        if security_run is not None and visual_run is not None:
-            run = merge_runs(security_run, visual_run)
-        else:
-            run = security_run or visual_run
-        if run is None:  # pragma: no cover - guarded by scan_mode validation
-            raise typer.Exit(2)
-        if llm_review:
-            _write_reports(run, requested, output_dir, summary=summary)
-            try:
-                if review_options is None:  # pragma: no cover - initialized with llm_review
-                    raise RuntimeError("system review configuration is unavailable")
-                error_console.print("[dim]Reviewing sanitized evidence with OpenRouter…[/dim]")
-                run = review_run(run, review_options, traffic=traffic)
-                if security_run is not None:
-                    security_run = _reviewed_snapshot(security_run, run)
-                elif visual_run is not None:
-                    visual_run = _reviewed_snapshot(visual_run, run)
-            except (httpx.HTTPError, OSError, RuntimeError, TypeError, ValueError) as error:
-                error_console.print(f"[red]Operational error:[/red] {error}")
-                raise typer.Exit(2) from error
-        run = replace(run, metrics_json=json.dumps(traffic.metrics(), sort_keys=True))
-        operational_failure = any(
-            result.status in {TargetStatus.PARTIAL, TargetStatus.FAILED} for result in run.targets
-        )
-        try:
-            _write_reports(run, requested, output_dir, summary=summary)
-            if pqc_csv is not None:
-                console.print(f"PQC CSV report: {write_pqc_csv(run, pqc_csv)}")
-            if push_to_secman:
-                _write_reports(run, ("json",), output_dir)
-            if (
-                security_run is not None
-                and visual_run is not None
-                and (push_to_secman or "json" in requested)
-            ):
-                write_json(security_run, output_dir / f"{run.run_id}-security.json")
-                write_json(visual_run, output_dir / f"{run.run_id}-visual.json")
-            if store_db and not traffic.cancelled:
-                error_console.print("[dim]Storing run in MariaDB…[/dim]")
                 try:
-                    store, connection = _database()
-                    try:
-                        store.save(run)
-                    finally:
-                        connection.close()
-                except (StorageError, OSError, ValueError):
-                    operational_failure = True
-                    error_console.print("MariaDB persistence failed; local report retained.")
-            if push_to_secman and not traffic.cancelled:
-                combined = scan_mode == "both"
-                for scan_snapshot, mode in (
-                    (security_run, "security-extended" if extended else "security"),
-                    (visual_run, "visual"),
-                ):
-                    if scan_snapshot is None:
-                        continue
-                    try:
-                        if secman_direct:
-                            _push_direct_to_secman(
-                                scan_snapshot,
-                                "pqc" if pqc_only else mode,
-                                allow_resolution=pqc_only or mode == "security",
-                                deferred=defer_secman,
-                            )
-                            continue
-                        _push_to_secman(
-                            scan_snapshot,
-                            active=scan_config.active if mode != "visual" else False,
-                            scanner_id=_scanner_id(
-                                "extended" if mode == "security-extended" else mode,
-                                combined=combined,
+                    if pqc_only:
+                        security_run = scan_all(
+                            batch,
+                            scan_config,
+                            progress=security_progress,
+                            traffic=traffic,
+                            pqc_only=True,
+                        )
+                    elif (
+                        browser_options is not None
+                        or snapshot is not None
+                        or dirbuster
+                        or selected_scanners
+                        or javascript_inventory
+                        or crawl_options is not None
+                        or agent_options is not None
+                    ):
+                        security_run = scan_all(
+                            batch,
+                            scan_config,
+                            progress=security_progress,
+                            dirbuster=dirbuster,
+                            external_scanners=selected_scanners,
+                            external_profile=reviewed_profile,
+                            crawl_options=crawl_options,
+                            agent_options=agent_options,
+                            javascript=javascript_inventory,
+                            script_origins=frozenset(
+                                allowed_origin(value) for value in allowed_origins or ()
                             ),
-                            mode=mode,
-                            terminal_coverage=mode == "security",
-                            deferred=defer_secman,
+                            traffic=traffic,
+                            browser_options=browser_options,
+                            api_operations=declared_operations,
+                            advisory_snapshot=snapshot,
+                            follow_external_redirects=follow_redirects,
                         )
-                    except (SecmanIntegrationError, OSError, ValueError):
+                    else:
+                        security_run = scan_all(
+                            batch,
+                            scan_config,
+                            progress=security_progress,
+                            traffic=traffic,
+                            follow_external_redirects=follow_redirects,
+                        )
+                finally:
+                    security_progress.close()
+            visual_run: ScanRun | None = None
+            if visual_options is not None:
+                visual_progress = _ScanProgress(
+                    "Visual scan",
+                    len(batch),
+                    f"concurrency {scan_config.concurrency}, "
+                    f"vision analysis {'on' if visual_options.analyze else 'off'}",
+                    quiet=summary,
+                )
+                try:
+                    visual_run = scan_visual_all(
+                        batch,
+                        scan_config,
+                        replace(visual_options, start_index=offset + 1),
+                        progress=visual_progress,
+                        traffic=traffic,
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    error_console.print(f"[red]Operational error:[/red] {error}")
+                    raise typer.Exit(2) from error
+                finally:
+                    visual_progress.close()
+            if refused:
+                if security_run is not None:
+                    security_run = replace(security_run, targets=(*security_run.targets, *refused))
+                if visual_run is not None:
+                    visual_run = replace(visual_run, targets=(*visual_run.targets, *refused))
+            run: ScanRun | None
+            if security_run is not None and visual_run is not None:
+                run = merge_runs(security_run, visual_run)
+            else:
+                run = security_run or visual_run
+            if run is None:  # pragma: no cover - guarded by scan_mode validation
+                raise typer.Exit(2)
+            if llm_review:
+                _write_reports(run, requested, output_dir, summary=summary)
+                try:
+                    if review_options is None:  # pragma: no cover - initialized with llm_review
+                        raise RuntimeError("system review configuration is unavailable")
+                    error_console.print("[dim]Reviewing sanitized evidence with OpenRouter…[/dim]")
+                    run = review_run(run, review_options, traffic=traffic)
+                    if security_run is not None:
+                        security_run = _reviewed_snapshot(security_run, run)
+                    elif visual_run is not None:
+                        visual_run = _reviewed_snapshot(visual_run, run)
+                except (httpx.HTTPError, OSError, RuntimeError, TypeError, ValueError) as error:
+                    error_console.print(f"[red]Operational error:[/red] {error}")
+                    raise typer.Exit(2) from error
+            run = replace(run, metrics_json=json.dumps(traffic.metrics(), sort_keys=True))
+            # For recurring scans an unchecked target is exit 3, not an operational failure.
+            unchecked = any(result.status in INCOMPLETE_STATUSES for result in run.targets)
+            operational_failure = not targets_from_secman_assets and unchecked
+            stop = False
+            try:
+                _write_reports(run, requested, output_dir, summary=summary)
+                if pqc_csv is not None and not targets_from_secman_assets:
+                    console.print(f"PQC CSV report: {write_pqc_csv(run, pqc_csv)}")
+                if push_to_secman:
+                    _write_reports(run, ("json",), output_dir)
+                if (
+                    security_run is not None
+                    and visual_run is not None
+                    and (push_to_secman or "json" in requested)
+                ):
+                    write_json(security_run, output_dir / f"{run.run_id}-security.json")
+                    write_json(visual_run, output_dir / f"{run.run_id}-visual.json")
+                if store_db and not traffic.cancelled:
+                    error_console.print("[dim]Storing run in MariaDB…[/dim]")
+                    try:
+                        store, connection = _database()
+                        try:
+                            store.save(run)
+                        finally:
+                            connection.close()
+                    except (StorageError, OSError, ValueError):
                         operational_failure = True
-                        error_console.print(
-                            f"{mode} synchronization failed; report/queue retained. Use delivery status."
-                        )
-        except (
-            AmbiguousSubject,
-            OSError,
-            SecmanIntegrationError,
-            StorageError,
-            ValueError,
-        ) as error:
-            error_console.print(f"[red]Operational error:[/red] {error}")
-            raise typer.Exit(2) from error
-        if operational_failure:
+                        error_console.print("MariaDB persistence failed; local report retained.")
+                if push_to_secman and not traffic.cancelled:
+                    combined = scan_mode == "both"
+                    for scan_snapshot, mode in (
+                        (security_run, "security-extended" if extended else "security"),
+                        (visual_run, "visual"),
+                    ):
+                        if scan_snapshot is None:
+                            continue
+                        try:
+                            if secman_direct:
+                                incomplete = _push_direct_to_secman(
+                                    scan_snapshot,
+                                    "pqc" if pqc_only else mode,
+                                    allow_resolution=pqc_only or mode == "security",
+                                    deferred=defer_secman,
+                                    screenshots=upload_screenshots and mode == "visual",
+                                    supersede=targets_from_secman_assets,
+                                )
+                                unchecked = unchecked or bool(incomplete)
+                                continue
+                            _push_to_secman(
+                                scan_snapshot,
+                                active=scan_config.active if mode != "visual" else False,
+                                scanner_id=_scanner_id(
+                                    "extended" if mode == "security-extended" else mode,
+                                    combined=combined,
+                                ),
+                                mode=mode,
+                                terminal_coverage=mode == "security",
+                                deferred=defer_secman,
+                                screenshots=upload_screenshots and mode == "visual",
+                            )
+                        except (SecmanIntegrationError, OSError, ValueError) as error:
+                            operational_failure = True
+                            stop = stop or (isinstance(error, _Undelivered) and error.unreachable)
+                            error_console.print(
+                                f"{mode} synchronization failed; report/queue retained. Use delivery status."
+                            )
+            except (
+                AmbiguousSubject,
+                OSError,
+                SecmanIntegrationError,
+                StorageError,
+                ValueError,
+            ) as error:
+                error_console.print(f"[red]Operational error:[/red] {error}")
+                raise typer.Exit(2) from error
+            found = False
+            if threshold_name != "NONE":
+                threshold = _SEVERITY[Severity[threshold_name]]
+                found = any(
+                    _SEVERITY[finding.severity] >= threshold
+                    for result in run.targets
+                    for finding in result.findings
+                )
+            return _Outcome(run, operational_failure, unchecked, found, stop or traffic.cancelled)
+
+    if not targets_from_secman_assets:
+        outcome = execute(targets, 0, ())
+        if outcome.failed:
             raise typer.Exit(2)
-        if threshold_name != "NONE":
-            threshold = _SEVERITY[Severity[threshold_name]]
-            if any(
-                _SEVERITY[finding.severity] >= threshold
-                for result in run.targets
-                for finding in result.findings
-            ):
-                raise typer.Exit(1)
+        if outcome.findings:
+            raise typer.Exit(1)
+        return
+
+    outcomes: list[_Outcome] = []
+    for start in range(0, len(targets), CHUNK_SIZE):
+        allowed, refused = split_skipped(
+            targets[start : start + CHUNK_SIZE],
+            AddressPolicy.from_config(scan_config),
+            tls_only=pqc_only,
+        )
+        outcomes.append(execute(allowed, start, refused))
+        if outcomes[-1].stop:
+            error_console.print(
+                "[red]Stopping:[/red] SecMan is unreachable or the run was cancelled"
+            )
+            break
+    if pqc_csv is not None:
+        combined_results = tuple(item for done in outcomes for item in done.run.targets)
+        path = write_pqc_csv(replace(outcomes[-1].run, targets=combined_results), pqc_csv)
+        console.print(f"PQC CSV report: {path}")
+    skipped_count = len(asset_list.invalid) + sum(
+        result.status is TargetStatus.SKIPPED for done in outcomes for result in done.run.targets
+    )
+    error_console.print(f"Skipped targets: {skipped_count}")
+    if any(done.failed or done.stop for done in outcomes):
+        raise typer.Exit(2)
+    if any(done.unchecked for done in outcomes):
+        raise typer.Exit(3)
+    if any(done.findings for done in outcomes):
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -1210,6 +1406,7 @@ def audit_import(
                         target_url=normalized.url,
                         commit_sha=commit_sha,
                         issue_urls=issue_urls,
+                        typed_fields=client.contract_version() >= 2,
                     )
                 )
         if output is not None:
@@ -1369,7 +1566,7 @@ def history_export(
 
 @app.command("delivery")
 def delivery_command(
-    action: Annotated[str, typer.Argument(help="status, retry, upload, or quarantine")],
+    action: Annotated[str, typer.Argument(help="status, retry, upload, quarantine, or purge")],
     report: Annotated[
         Path | None, typer.Option("--report", help="upload: saved JSON report (<= 16 MiB).")
     ] = None,
@@ -1403,20 +1600,21 @@ def delivery_command(
 
     status: list the queue. retry: send pending records (scanner-based and direct). upload
     --report FILE (--scanner-id ID | --direct) [--mode ...]: enqueue and send a saved report.
-    quarantine --delivery-id ID: park a permanently blocked record.
+    quarantine --delivery-id ID: park a permanently blocked record. purge [--delivery-id ID]:
+    delete quarantined records (they count against the queue limit until then).
 
     Example: secman-web-check delivery upload --report scan-output/<run>.json --direct --mode pqc
     """
-    from .delivery import enqueue, enqueue_direct, queue_path, synchronize
+    from .delivery import deliver, direct_templates, queue_path, synchronize, templates
     from .integration_outbox import DeliveryError, Outbox
 
-    if action not in {"status", "retry", "upload", "quarantine"} or mode not in {
+    if action not in {"status", "retry", "upload", "quarantine", "purge"} or mode not in {
         "security",
         "security-extended",
         "visual",
         "pqc",
     }:
-        raise typer.BadParameter("Choose status/retry/upload/quarantine and a supported mode")
+        raise typer.BadParameter("Choose status/retry/upload/quarantine/purge and a supported mode")
     try:
         if action == "upload":
             if direct:
@@ -1426,7 +1624,7 @@ def delivery_command(
                     or report.stat().st_size > 16 * 1024 * 1024
                 ):
                     raise ValueError("A bounded JSON report and no scanner ID are required")
-                enqueue_direct(json.loads(report.read_text()), mode)
+                records = direct_templates(json.loads(report.read_text()), mode)
             else:
                 if (
                     report is None
@@ -1435,13 +1633,17 @@ def delivery_command(
                     or report.stat().st_size > 16 * 1024 * 1024
                 ):
                     raise ValueError("A bounded JSON report and scanner ID are required")
-                enqueue(json.loads(report.read_text()), scanner_id, mode)
+                records = templates(json.loads(report.read_text()), scanner_id, mode)
+            deliver(records, _integration_client, deferred=defer)
         queue = Outbox(queue_path())
         try:
             if action == "quarantine":
                 if not delivery_id:
                     raise ValueError("--delivery-id is required")
                 queue.quarantine(delivery_id)
+                rows = queue.status()
+            elif action == "purge":
+                error_console.print(f"Purged {queue.purge(delivery_id)} quarantined record(s).")
                 rows = queue.status()
             elif action != "status" and not defer:
                 rows = synchronize(queue, _integration_client, resume=resume_blocked)

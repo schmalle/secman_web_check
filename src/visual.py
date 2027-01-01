@@ -55,6 +55,7 @@ from .targets import (
     resolve_allowed,
 )
 from .traffic import TrafficController, traffic_run
+from .wire import MAX_SCREENSHOT_BYTES
 
 _SYSTEM_PROMPT = """Review an operator-redacted web screenshot. Report only content visible
 in the crop. A public page, login form, or generic error is not a finding. Return category,
@@ -84,6 +85,8 @@ class VisualOptions:
     traffic: TrafficController | None = None
     capture_screenshots: bool = True
     start_index: int = 1
+    # For upload: also keep a JPEG copy of a screenshot that is over the attachment limit.
+    jpeg_copy: bool = False
     redirect_only: bool = False
 
     def __post_init__(self) -> None:
@@ -118,7 +121,7 @@ class PageCapture:
 
 def _safe_name(target: NormalizedTarget, index: int) -> str:
     host = re.sub(r"[^A-Za-z0-9._-]+", "-", target.host).strip("-") or "target"
-    return f"{index:04d}-{host}.png"
+    return f"{index:04d}-{re.sub(r'\.{2,}', '.', host.strip('.'))}.png"
 
 
 def _safe_error(error: BaseException) -> str:
@@ -204,6 +207,14 @@ def _route_handler(
         await route.fulfill(status=evidence.status_code, headers=headers, body=evidence.body)
 
     return handle
+
+
+async def _jpeg_copy(page: Any, path: Path, area: dict[str, Any]) -> None:
+    """Lower the quality until the copy fits; one that never fits is left out on upload."""
+    for quality in (60, 45, 30, 15):
+        await page.screenshot(path=str(path), type="jpeg", quality=quality, **area)
+        if path.stat().st_size <= MAX_SCREENSHOT_BYTES:
+            return
 
 
 class BrowserCapturer:
@@ -512,18 +523,22 @@ class BrowserCapturer:
                     "() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)"
                 )
                 async with self._screenshot_lock:
-                    if isinstance(page_height, int) and page_height > 4000:
-                        await page.screenshot(
-                            path=str(path),
-                            clip={
+                    tall = isinstance(page_height, int) and page_height > 4000
+                    area: dict[str, Any] = (
+                        {
+                            "clip": {
                                 "x": 0,
                                 "y": 0,
                                 "width": self.options.viewport_width,
                                 "height": 4000,
-                            },
-                        )
-                    else:
-                        await page.screenshot(path=str(path), full_page=True)
+                            }
+                        }
+                        if tall
+                        else {"full_page": True}
+                    )
+                    await page.screenshot(path=str(path), **area)
+                    if self.options.jpeg_copy and path.stat().st_size > MAX_SCREENSHOT_BYTES:
+                        await _jpeg_copy(page, path.with_suffix(".jpg"), area)
             return PageCapture(
                 target.url,
                 final_url,
@@ -777,6 +792,7 @@ async def _scan_visual_async(
                 browser_navigation_observed=capture.browser_navigation_observed,
                 browser_navigation_diagnostic=capture.browser_navigation_diagnostic,
                 browser_navigation_hops=capture.browser_navigation_hops,
+                screenshot_path=capture.screenshot_path,
                 started_at=target_started,
                 completed_at=datetime.now(UTC),
             )
@@ -827,7 +843,7 @@ def scan_visual_all(
                 target,
                 config,
                 _operation="visual",
-                visual_options=replace(options, start_index=index + 1),
+                visual_options=replace(options, start_index=options.start_index + index),
                 traffic=traffic,
             ): index
             for index, target in enumerate(targets)
@@ -897,8 +913,9 @@ def merge_runs(security: ScanRun, visual: ScanRun) -> ScanRun:
             TargetResult(
                 target=left.target,
                 status=(
-                    TargetStatus.SUCCESS
-                    if left.status == right.status == TargetStatus.SUCCESS
+                    left.status
+                    if left.status == right.status
+                    and left.status in {TargetStatus.SUCCESS, TargetStatus.SKIPPED}
                     else TargetStatus.PARTIAL
                 ),
                 findings=tuple(

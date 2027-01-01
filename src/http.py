@@ -112,6 +112,7 @@ class HttpResponseEvidence:
     elapsed_seconds: float
     redirect_url: str | None = None
     blocked_redirect_reason: str | None = None
+    excluded_redirect: str | None = None  # destination host that was deliberately not followed
 
     @property
     def url(self) -> str:
@@ -475,6 +476,7 @@ class HttpCollector:
                     return tuple(results)
                 destination = None
                 reason = None
+                excluded = None
                 try:
                     if not location:
                         raise TargetError("Missing redirect location")
@@ -482,22 +484,25 @@ class HttpCollector:
                 except (TargetError, ValueError):
                     reason = "Missing or invalid redirect location"
                 if destination is not None:
-                    if current.scheme == "https" and destination.scheme == "http":
+                    if self._policy.exclusions.excludes(destination.host):
+                        excluded = destination.host
+                    elif current.scheme == "https" and destination.scheme == "http":
                         reason = "HTTPS downgrade"
                     elif self._allowed_origins is not None:
                         try:
                             self._check_origin(destination)
                         except AddressDenied:
                             reason = "Redirect origin denied by policy"
-                    if reason is None and len(results) >= self.config.max_redirects:
+                    if not (reason or excluded) and len(results) >= self.config.max_redirects:
                         reason = "Redirect limit reached"
                 evidence = replace(
                     evidence,
                     redirect_url=None if destination is None else _safe_url(destination.url),
                     blocked_redirect_reason=reason,
+                    excluded_redirect=excluded,
                 )
                 results.append(evidence)
-                if reason is not None or destination is None:
+                if reason or excluded or destination is None:
                     return tuple(results)
                 current = destination
                 if evidence.status_code == 303 and method != "HEAD":

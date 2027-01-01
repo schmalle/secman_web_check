@@ -32,6 +32,10 @@ Exactly one target source is required:
 | `--targets-csv PATH` | Exact `awsAccountNumber,target` or `awsAccountNumber,target,owner` header; 9–12 digit account number (may be blank when `owner` is set); whitespace-separated targets allowed in a cell |
 | `--targets-from-secman` | Authorized subjects bound to the selected scanner; requires SecMan configuration |
 | `--targets-from-crtsh DOMAIN` | Subdomains of `DOMAIN` from crt.sh Certificate Transparency data; see below |
+| `--targets-from-secman-assets` | Every web asset SecMan knows; needs `--push-to-secman --secman-direct` (no `--defer-secman`) and contract version 2. See [SECMAN.md](SECMAN.md#recurring-checks-of-every-secman-web-asset) |
+
+`--exclude-hosts-file PATH` (one host or `*.suffix` per line) applies to
+`--targets-from-secman-assets` only.
 
 ### Certificate Transparency discovery (`--targets-from-crtsh`)
 
@@ -70,6 +74,7 @@ rejected. A target whose hostname has no DNS answer fails with
 | `--push-to-secman` | off | Upload atomic mode-specific snapshots through REST v1 |
 | `--pqc-only` | off | Run only the post-quantum TLS readiness probe; see below |
 | `--summary` | off | Print aggregate counts instead of per-target results and progress lines |
+| `--upload-screenshots` | off | With `--push-to-secman` and `visual` or `both`: upload the raw screenshots too |
 
 `--pqc-csv PATH` additionally writes one line per target (`target,ok,pqc_status,preferred_group,reason`;
 `ok` is `yes`, `partial`, `no` or `unknown`), including targets without findings.
@@ -102,8 +107,8 @@ described in [CHECKS.md](CHECKS.md#post-quantum-readiness). No HTTP request, no
 `security.txt` fetch and no SSLyze inventory is made: per target, DNS is resolved and
 revalidated under the normal address policy and at most four TLS ClientHellos are sent
 to the pinned IP. Only `WEB-TLS-PQC-KEX-MISSING` and `WEB-TLS-PQC-KEX-NOT-PREFERRED` are
-evaluated. The run profile is `pqc-only`, and the certificate key/signature inventory
-stays empty because it comes from the full TLS scan. Plain-HTTP targets fail with
+evaluated. The run profile is `pqc-only`. After a conclusive probe, one more ordinary TLS
+handshake records the certificate key and signature algorithm. Plain-HTTP targets fail with
 `Post-quantum TLS readiness requires an HTTPS target`; an inconclusive probe marks the
 target partial (exit 2). Redirect destinations are not followed.
 
@@ -336,6 +341,9 @@ conflicts with `--targets-from-secman`. Runs are sent per mode (`security`,
 --direct --mode security|security-extended|visual|pqc [--defer]` uploads a saved report
 (never resolving). Details: [SECMAN.md](SECMAN.md#direct-import-no-scanner-registration).
 
+`delivery status|retry|upload|quarantine|purge`: `purge` deletes quarantined records
+(`--delivery-id` for one). Only undelivered records count against the queue limit.
+
 Scanner-based SecMan upload requires HTTPS `SECMAN_URL`, a token or username/password, and applicable IDs:
 `SECMAN_SECURITY_SCANNER_ID` for baseline, `SECMAN_EXTENDED_SCANNER_ID` for any selected
 extended security/JS/review/browser/TLS-vulnerability capability, and
@@ -359,6 +367,11 @@ Comparison exits 0 for a valid comparison; it is not a severity gate.
 | `0` | No operational failure and no finding meets the selected threshold |
 | `1` | A finding meets `--fail-on` |
 | `2` | Invalid configuration, partial/failed target, or handled adapter failure |
+
+With `--targets-from-secman-assets`, a partial or failed target is not an operational
+failure: after everything was delivered the exit code is `3`. Skipped targets are counted
+in the output and do not change the exit code. Delivery or database failures stay `2`, which
+takes precedence over `3`, then `1`.
 
 Operational failure takes precedence. `--fail-on none` disables only severity gating.
 Zero does not assert comprehensive security. Report files can exist even if database or
@@ -386,6 +399,10 @@ Both scripts can save results to SecMan: `--push-to-secman`, `--defer-secman`,
 `--secman-password-file`, `--env-file FILE` (Proton Pass) or `--secret-id ID [--region R]`
 (AWS Secrets Manager). `--help` on either script and `scan --help` show examples; see
 [SECMAN.md](SECMAN.md#saving-results-to-secman-from-the-wrapper-scripts).
+`scan-recurring.sh` checks every SecMan web asset on a schedule. Short scripts in
+`examples/` cover SecMan assets, saved-report upload, audit import, visual checks with
+redacted crops, crt.sh targets, compare, history and queue maintenance; run each with
+`--help`.
 `scan-list-proton-pass.sh` and `scan-list-aws-secrets.sh` are start scripts for `scan-list.sh` with
 the credential source preselected (see the same section).
 The AWS wrapper accepts `--secret-id`, optional `--region`, and scan arguments after `--`;

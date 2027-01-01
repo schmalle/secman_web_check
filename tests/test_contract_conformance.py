@@ -21,6 +21,7 @@ from secman_web_check.models import (
 from secman_web_check.reports.json_report import run_document
 from secman_web_check.secman import DIRECT_MODES, IntegrationSubject
 from secman_web_check.targets import normalize_target
+from secman_web_check.wire import strip_to_v1
 
 FIXTURES = Path(__file__).parent / "fixtures"
 RUN = json.loads((FIXTURES / "integration-run-v1.json").read_text())
@@ -84,13 +85,14 @@ def _document(profile: str = "pqc-only") -> dict:
 
 @pytest.mark.parametrize("mode", DIRECT_MODES)
 def test_direct_body_has_exactly_the_fixture_fields(mode: str) -> None:
-    body = direct_templates(_document(), mode)[0]["body"]
+    # The v1 shape is what a server without contract version 2 receives.
+    body = strip_to_v1(direct_templates(_document(), mode)[0]["body"])
 
     # owner is optional: sent only for targets that have one.
     assert set(body) == set(DIRECT) - {"owner"}
     owned = _document()
     owned["targets"][0]["owner"] = DIRECT["owner"]
-    assert set(direct_templates(owned, mode)[0]["body"]) == set(DIRECT)
+    assert set(strip_to_v1(direct_templates(owned, mode)[0]["body"])) == set(DIRECT)
     assert body["mode"] == mode
     assert body["runKey"].startswith("secman-web-check-direct-v1:")
     assert len(body["runKey"]) == len("secman-web-check-direct-v1:") + 64
@@ -125,3 +127,43 @@ def test_scanner_bound_body_stays_within_the_run_fixture() -> None:
     assert body["runKey"].startswith("secman-web-check-v1:")
     for finding in body["findings"]:
         assert REQUIRED_FINDING_KEYS <= set(finding) <= set(RUN["findings"][0])
+
+
+RUN_V2 = json.loads((FIXTURES / "integration-run-v2.json").read_text())
+DIRECT_V2 = json.loads((FIXTURES / "integration-direct-run-v2.json").read_text())
+
+
+def _v2_document(tmp_path: Path) -> tuple[dict, Path]:
+    document = _document("security:passive")
+    document["targets"][0]["secmanAssetId"] = DIRECT_V2["assetId"]
+    shot = tmp_path / "0001-www.example.com.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    return document, shot
+
+
+@pytest.mark.parametrize("mode", DIRECT_MODES)
+def test_direct_body_stays_within_the_v2_fixture(mode: str, tmp_path: Path) -> None:
+    document, shot = _v2_document(tmp_path)
+
+    body = direct_templates(document, mode, screenshots=[shot])[0]["body"]
+
+    assert set(body) == set(DIRECT_V2)
+    assert body["assetId"] == DIRECT_V2["assetId"]
+    for finding in body["findings"]:
+        assert set(finding) <= set(DIRECT_V2["findings"][0])
+        assert finding["ruleId"] == "WEB-TLS-PQC-KEX-MISSING"
+        assert finding["validation"] == "DETERMINISTIC"
+    assert set(body["diagnostics"]) <= set(DIRECT_V2["diagnostics"])
+    assert set(body["screenshots"][0]) == set(DIRECT_V2["screenshots"][0])
+    for engine in body["diagnostics"]["engines"]:
+        assert set(engine) <= {"engine", "status", "files"}
+
+
+def test_scanner_bound_body_stays_within_the_v2_run_fixture(tmp_path: Path) -> None:
+    document, shot = _v2_document(tmp_path)
+
+    body = templates(document, 1, "visual", screenshots=[shot])[0]["body"]
+
+    assert set(body) - {"inventory", "pqc", "screenshots"} <= set(RUN_V2) - {"personalData"}
+    assert set(body["findings"][0]) <= set(RUN_V2["findings"][0])
+    assert "assetId" not in body

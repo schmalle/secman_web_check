@@ -1,0 +1,4 @@
+# Hosts that scan-recurring.sh must leave out: one exact host or *.suffix per line.
+# *.example.net covers every subdomain, not example.net itself.
+legacy.example.com
+*.partner.example.net
