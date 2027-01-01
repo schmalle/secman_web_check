@@ -477,14 +477,14 @@ export function summarizeTls(versions: {version: string; state: string}[]): stri
 
 ### Task 14: Client delivery and contract fixtures
 
-**Files:** `extensions/secman_web_check/src/secman.py:195-230`, `tests/test_secman_integration_results.py`, `tests/fixtures/integration-run-v1.json`. Copy the fixture into `extensions/{secman_ai_github,secman_visual_check,secman_source}/tests/fixtures/integration-run-v1.json`.
+**Files:** `extensions/secman_web_check/src/secman.py:195-230`, `tests/test_secman_integration_results.py`, `tests/fixtures/integration-run-v1.json`. Copy the fixture into `extensions/secman_source/tests/fixtures/integration-run-v1.json`.
 
 **Interfaces — Produces:** `_tls_body(inventory: TlsProtocolInventory) -> dict[str, Any]` (camelCase keys per Task 11). The `body["inventory"]` block is emitted when `exposure is not None or components or tls_inventory is not None`, with `"tls"` included when present.
 
 - [ ] **Step 1: Failing tests:** `test_run_body_includes_tls_inventory` (exact dict for a 2-endpoint inventory), `test_run_body_omits_tls_when_absent`, `test_run_key_changes_when_tls_changes`.
 - [ ] **Step 2–3:** Implement → `uv run --locked pytest tests/test_secman_integration_results.py -q` (PASS).
-- [ ] **Step 4:** From the secman root: `./scripts/check-integration-contract.sh --run`. Expected: exit 0 (the `cmp` of all four fixtures plus the client and backend suites).
-- [ ] **Step 5:** Commit in each extension repo, path-scoped, e.g. `git -C extensions/secman_web_check commit -m "feat(secman): deliver TLS protocol inventory" -- src/secman.py tests/test_secman_integration_results.py tests/fixtures/integration-run-v1.json`, and fixture-only commits in the other three. Never push.
+- [ ] **Step 4:** From the secman root: `./scripts/check-integration-contract.sh --run`. Expected: exit 0 (the `cmp` of both v1 fixtures plus the client and backend suites).
+- [ ] **Step 5:** Commit in each extension repo, path-scoped, e.g. `git -C extensions/secman_web_check commit -m "feat(secman): deliver TLS protocol inventory" -- src/secman.py tests/test_secman_integration_results.py tests/fixtures/integration-run-v1.json`, and a fixture-only commit in `secman_source`. Never push.
 
 ### Task 15: SecMan docs and finalization
 
