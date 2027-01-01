@@ -113,7 +113,7 @@ def test_imported_asset_id_cannot_override_target_identity():
         prepare(client, {"scannerId": 1, "assetId": 3, "url": "https://example.com/", "body": {}})
 
 
-def _pqc_run(profile: str = "pqc-only"):
+def _pqc_run(profile: str = "pqc-only", status: TargetStatus = TargetStatus.SUCCESS):
     from secman_web_check.models import Finding, PqcObservation, PqcStatus, Severity
 
     now = datetime.now(UTC)
@@ -123,8 +123,10 @@ def _pqc_run(profile: str = "pqc-only"):
     other = Finding.create("WEB-HSTS-001", "https://example.com/", Severity.HIGH, "h")
     target = TargetResult(
         normalize_target("https://example.com/"),
-        TargetStatus.SUCCESS,
+        status,
         findings=(finding, other),
+        # scan_pqc_target always marks itself incomplete for the other modes.
+        complete=False,
         started_at=now,
         completed_at=now,
         pqc=PqcObservation(PqcStatus.CLASSICAL_ONLY, "93.184.216.34", tls13=True),
@@ -144,6 +146,15 @@ def test_direct_templates_pqc_mode_keeps_only_pqc_findings_and_resolves_only_liv
     assert live["pqc"]["endpoint"] == "https://example.com:443/"
     assert live["inventory"] is None and live["mode"] == "pqc"
     assert live["runKey"].startswith("secman-web-check-direct-v1:")
+
+
+def test_direct_templates_never_resolve_an_unsuccessful_pqc_probe():
+    from secman_web_check.delivery import direct_templates
+
+    for status in (TargetStatus.PARTIAL, TargetStatus.FAILED):
+        document = run_document(_pqc_run(status=status))
+        body = direct_templates(document, "pqc", allow_resolution=True)[0]["body"]
+        assert body["completeCoverage"] is False
 
 
 def test_direct_templates_never_resolve_a_full_scan_as_pqc():
@@ -257,3 +268,20 @@ def test_scanner_version_comes_from_package_metadata():
     assert json.loads(body["metadataJson"])["scannerVersion"] == importlib.metadata.version(
         "secman-web-check"
     )
+
+
+def test_direct_templates_send_the_owner_only_when_present():
+    from dataclasses import replace
+
+    from secman_web_check.delivery import direct_templates
+
+    run = _pqc_run()
+    target = run.targets[0]
+    owned = replace(target, target=replace(target.target, owner="team@example.org"))
+    plain = direct_templates(run_document(run), "pqc")[0]["body"]
+    body = direct_templates(run_document(replace(run, targets=(owned,))), "pqc")[0]["body"]
+
+    assert "owner" not in plain and body["owner"] == "team@example.org"
+    assert body["runKey"] != plain["runKey"]
+    scanner_bound = templates(run_document(replace(run, targets=(owned,))), 1, "security")
+    assert "owner" not in scanner_bound[0]["body"]

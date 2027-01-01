@@ -1,0 +1,4 @@
+awsAccountNumber,target,owner
+111122223333,https://www.example.com/,platform-team@example.org
+444455556666,https://shop.example.com/,shop-team@example.org
+,https://www.example.org/,web-team@example.org

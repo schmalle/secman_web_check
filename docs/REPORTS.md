@@ -14,7 +14,7 @@ The JSON hierarchy is:
 
 ```text
 runId, profile, startedAt, completedAt
-└── targets[]: url, awsAccountNumber, status, complete, inventoryComplete, errors[], timestamps
+└── targets[]: url, awsAccountNumber, owner, status, complete, inventoryComplete, errors[], timestamps
     ├── coverage: pagesScanned, pagesDiscovered, pages[], crawlRequests,
     │             httpRequests, crawlComplete,
     │             agentActions, agentComplete
@@ -63,6 +63,7 @@ sanitized evidence represented by the report and never receives response bodies.
 
 `awsAccountNumber` is a nullable string. It is populated when the target came from
 `--targets-csv` and omitted as `null` for positional, plain-file, and SecMan-bound targets.
+`owner` is likewise nullable and comes from the optional `owner` CSV column.
 
 Exposure `reachability` is `REACHABLE`, `AUTHENTICATED`, or `UNKNOWN`. `AUTHENTICATED`
 means the collected body was exactly `{"message":"Missing Authentication Token"}`

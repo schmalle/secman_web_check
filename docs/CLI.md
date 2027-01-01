@@ -29,7 +29,7 @@ Exactly one target source is required:
 | --- | --- |
 | Positional `TARGET` | HTTP(S) URL or hostname; HTTPS assumed without scheme |
 | `--targets-file PATH` | UTF-8 targets, separated by line, space, or `, `/`; `; `#` comments and URL fragments dropped |
-| `--targets-csv PATH` | Exact `awsAccountNumber,target` header; 9–12 digit account number; whitespace-separated targets allowed in a cell |
+| `--targets-csv PATH` | Exact `awsAccountNumber,target` or `awsAccountNumber,target,owner` header; 9–12 digit account number (may be blank when `owner` is set); whitespace-separated targets allowed in a cell |
 | `--targets-from-secman` | Authorized subjects bound to the selected scanner; requires SecMan configuration |
 | `--targets-from-crtsh DOMAIN` | Subdomains of `DOMAIN` from crt.sh Certificate Transparency data; see below |
 
@@ -108,7 +108,8 @@ stays empty because it comes from the full TLS scan. Plain-HTTP targets fail wit
 target partial (exit 2). Redirect destinations are not followed.
 
 Every target in a PQC-only run is marked incomplete, so it can never resolve other
-findings by absence. For the same reason `--pqc-only` cannot be combined with
+findings by absence. The one exception: a successful probe uploaded live with
+`--secman-direct` resolves earlier PQC findings. For the same reason `--pqc-only` cannot be combined with
 scanner-based `--push-to-secman` (use `--push-to-secman --secman-direct`, which sends it to
 its own `pqc` system scanner), `--scan-mode visual|both`, or any other scan opt-in (`--active`,
 `--tls-vulnerabilities`, `--crawl`, `--dirbuster`, `--external-scanner`,

@@ -202,11 +202,12 @@ def direct_templates(
             common["findings"] = [
                 f for f in common["findings"] if str(f["externalId"]).startswith("WEB-TLS-PQC-")
             ]
+            # A PQC-only target is always marked incomplete; a successful probe still covers
+            # everything the pqc system scanner owns.
             common["completeCoverage"] = bool(
                 allow_resolution
                 and document.get("profile") == "pqc-only"
                 and target["status"] == "SUCCESS"
-                and target["complete"] is True
             )
         pqc = _pqc_wire(target)
         body: dict[str, Any] = {
@@ -219,6 +220,8 @@ def direct_templates(
             else None,
             "pqc": pqc if mode != "visual" else None,
         }
+        if target.get("owner"):
+            body["owner"] = target["owner"]
         body["runKey"] = (
             "secman-web-check-direct-v1:" + hashlib.sha256(canonical(body).encode()).hexdigest()
         )

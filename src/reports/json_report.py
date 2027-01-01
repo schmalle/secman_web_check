@@ -105,6 +105,7 @@ def _target_document(target: TargetResult) -> dict[str, Any]:
     return {
         "url": public_url(target.target.url),
         "awsAccountNumber": target.target.aws_account_number,
+        "owner": target.target.owner,
         "secmanSubjectId": target.target.secman_subject_id,
         "secmanAssetId": target.target.secman_asset_id,
         "status": target.status.value,

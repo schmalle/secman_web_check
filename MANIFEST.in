@@ -2,7 +2,7 @@ include .env.example
 include uv.lock
 recursive-include db *.sql
 recursive-include docs *.md *.json
-recursive-include examples *.toml *.txt *.csv *.env
+recursive-include examples *.toml *.txt *.csv *.env *.sh
 recursive-include scripts *.sh *.py
 recursive-include testdata *.csv
 recursive-include src/prompts *.txt

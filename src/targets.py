@@ -6,6 +6,7 @@ import csv
 import ipaddress
 import re
 import socket
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -81,6 +82,7 @@ class NormalizedTarget:
     aws_account_number: str | None = None
     secman_subject_id: int | None = None
     secman_asset_id: int | None = None
+    owner: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,34 +180,37 @@ def load_targets(
     lines are skipped and recorded in ``LoadedTargets.skipped``.
     """
     skipped: list[SkippedTarget] = []
-    values: list[tuple[str, str | None]] = []
+    values: list[tuple[str, str | None, str | None]] = []
     if single is not None:
-        values.append((single, None))
+        values.append((single, None, None))
     if file is not None:
         for line in file.read_text(encoding="utf-8-sig").splitlines():
-            values.extend((value, None) for value in _split_targets(line))
+            values.extend((value, None, None) for value in _split_targets(line))
     if csv_file is not None:
         values.extend(_load_csv_values(csv_file, strict=strict, skipped=skipped))
 
     targets: list[NormalizedTarget] = []
-    seen: dict[str, str | None] = {}
-    for value, aws_account_number in values:
+    seen: dict[str, tuple[str | None, str | None]] = {}
+    for value, aws_account_number, owner in values:
         try:
-            target = replace(normalize_target(value), aws_account_number=aws_account_number)
+            target = replace(
+                normalize_target(value), aws_account_number=aws_account_number, owner=owner
+            )
         except TargetError as error:
             if strict:
                 raise
             skipped.append(SkippedTarget(value=value, reason=str(error)))
             continue
-        previous_account = seen.get(target.url)
-        if target.url in seen and previous_account != aws_account_number:
-            reason = f"target {target.url} is assigned to more than one AWS account"
+        previous = seen.get(target.url)
+        if previous is not None and previous != (aws_account_number, owner):
+            conflict = "AWS account" if previous[0] != aws_account_number else "owner"
+            reason = f"target {target.url} is assigned to more than one {conflict}"
             if strict:
                 raise TargetError(reason)
             skipped.append(SkippedTarget(value=value, reason=reason))
             continue
         if target.url not in seen:
-            seen[target.url] = aws_account_number
+            seen[target.url] = (aws_account_number, owner)
             targets.append(target)
     return LoadedTargets(targets=tuple(targets), skipped=tuple(skipped))
 
@@ -227,21 +232,25 @@ def _load_csv_values(
     *,
     strict: bool,
     skipped: list[SkippedTarget],
-) -> list[tuple[str, str]]:
-    """Read AWS account and target pairs from a header-based CSV file."""
+) -> list[tuple[str, str | None, str | None]]:
+    """Read AWS account, target and optional owner rows from a header-based CSV file."""
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
-        if reader.fieldnames != ["awsAccountNumber", "target"]:
-            raise TargetError("target CSV header must be exactly awsAccountNumber,target")
+        columns = ["awsAccountNumber", "target"]
+        if reader.fieldnames not in (columns, [*columns, "owner"]):
+            raise TargetError("target CSV header must be exactly awsAccountNumber,target[,owner]")
 
-        values: list[tuple[str, str]] = []
+        values: list[tuple[str, str | None, str | None]] = []
         for line_number, row in enumerate(reader, start=2):
             account = (row.get("awsAccountNumber") or "").strip()
             target = (row.get("target") or "").strip()
+            owner = (row.get("owner") or "").strip()
             reason: str | None = None
             if None in row:
                 reason = f"target CSV row {line_number} has too many columns"
-            elif not re.fullmatch(r"[0-9]{9,12}", account):
+            elif len(owner) > 255 or any(unicodedata.category(c) == "Cc" for c in owner):
+                reason = f"target CSV row {line_number} has an invalid owner"
+            elif (account or not owner) and not re.fullmatch(r"[0-9]{9,12}", account):
                 reason = f"target CSV row {line_number} has an invalid AWS account number"
             elif not target:
                 reason = f"target CSV row {line_number} has an empty target"
@@ -250,7 +259,9 @@ def _load_csv_values(
                     raise TargetError(reason)
                 skipped.append(SkippedTarget(value=target, reason=reason))
                 continue
-            values.extend((candidate, account) for candidate in _split_targets(target))
+            values.extend(
+                (candidate, account or None, owner or None) for candidate in _split_targets(target)
+            )
     return values
 
 

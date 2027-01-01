@@ -200,6 +200,14 @@ secman-web-check scan --targets-from-crtsh example.com --pqc-only \
   --push-to-secman --secman-direct
 ```
 
+To import your own server list (with accounts and owners) for PQC readiness, use
+`examples/pqc-import.sh`. It needs `SECMAN_URL`, `SECMAN_USERNAME` and `SECMAN_PASSWORD`:
+
+```bash
+./examples/pqc-import.sh --dry-run examples/targets-owners.csv   # scan only
+./examples/pqc-import.sh examples/targets-owners.csv             # scan and import
+```
+
 #### SecMan credentials
 
 Use the username and password of a SecMan user holding `VULN` (or `ADMIN` if the scanner
@@ -324,6 +332,18 @@ reports and narrows SecMan subject matching before URI or hostname matching. A n
 target cannot be assigned to two different accounts in the same file. A target cell may
 list several whitespace-separated targets; each is scanned under the same account number.
 
+An optional third column names the owner of the server:
+
+```csv
+awsAccountNumber,target,owner
+111122223333,https://www.example.com/,platform-team@example.org
+,https://www.example.org/,web-team@example.org
+```
+
+The owner is at most 255 characters without control characters. A row with an owner may
+leave the account number blank. With `--secman-direct`, SecMan uses the owner for a newly
+created asset or one that has no real owner yet; it never replaces an owner someone set.
+
 A line that fails validation never stops a list scan by default: the line is skipped
 with a warning on stderr, and scanning continues with the remaining targets. This
 applies to plain target files and to individual CSV rows; a malformed CSV header, an
@@ -435,7 +455,8 @@ Uploads use `/api/integrations/v1`, never fall back to legacy ingestion, and sub
 target as an atomic snapshot. Security snapshots may include exposure and component
 inventory; visual snapshots remain finding-only. Partial or failed coverage never
 resolves older findings or components. Baseline resolution additionally requires an exact
-operator-approved `SECMAN_BASELINE_PROFILE_SHA256`; other uploads remain non-terminal.
+operator-approved `SECMAN_BASELINE_PROFILE_SHA256`; other uploads remain non-terminal,
+except a successful live `--pqc-only --secman-direct` probe, which resolves PQC findings.
 See [SecMan integration](docs/SECMAN.md).
 
 To resolve the SecMan credentials with Proton Pass, copy the reference-only example,

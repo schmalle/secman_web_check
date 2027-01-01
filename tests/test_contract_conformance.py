@@ -86,7 +86,11 @@ def _document(profile: str = "pqc-only") -> dict:
 def test_direct_body_has_exactly_the_fixture_fields(mode: str) -> None:
     body = direct_templates(_document(), mode)[0]["body"]
 
-    assert set(body) == set(DIRECT)
+    # owner is optional: sent only for targets that have one.
+    assert set(body) == set(DIRECT) - {"owner"}
+    owned = _document()
+    owned["targets"][0]["owner"] = DIRECT["owner"]
+    assert set(direct_templates(owned, mode)[0]["body"]) == set(DIRECT)
     assert body["mode"] == mode
     assert body["runKey"].startswith("secman-web-check-direct-v1:")
     assert len(body["runKey"]) == len("secman-web-check-direct-v1:") + 64
