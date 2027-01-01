@@ -5,3 +5,6 @@ PATH=/usr/local/bin:/usr/bin:/bin
 0 2 * * * /opt/secman_web_check/scripts/scan-recurring.sh --env-file /etc/secman-web-check/pass.env --exclude-hosts-file /etc/secman-web-check/exclude-hosts.txt >>/var/log/secman-web-check.log 2>&1
 # AWS Secrets Manager instead:
 # 0 2 * * * /opt/secman_web_check/scripts/scan-recurring.sh --secret-id prod/secman/web-check --region eu-central-1 >>/var/log/secman-web-check.log 2>&1
+# Only the AWS public IPs imported into SecMan, Sundays 04:00. The daily run above already includes
+# them in the post-quantum probe; use this instead of it for a separate cadence, not at the same time.
+# 0 4 * * 0 /opt/secman_web_check/scripts/scan-recurring.sh --env-file /etc/secman-web-check/pass.env --aws-ips-only >>/var/log/secman-web-check.log 2>&1

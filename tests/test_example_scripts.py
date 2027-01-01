@@ -85,3 +85,21 @@ def test_recurring_runs_never_overlap(tmp_path: Path) -> None:
         assert first.wait(timeout=20) == 0
 
     assert second.returncode == 2 and "already running" in second.stderr
+
+
+def test_recurring_passes_the_aws_address_options_through(tmp_path: Path) -> None:
+    script = str(ROOT / "scripts" / "scan-recurring.sh")
+    secret = ("--secret-id", "example/secret", "--dry-run")
+
+    plain = _run(script, *secret)
+    chosen = _run(script, *secret, "--aws-ips-only", "--include-nat")
+    included = _run(script, *secret, "--security", "--include-aws-ips")
+    helped = _run(script, "--help")
+
+    assert "--aws-ips" not in plain.stdout and "--include-" not in plain.stdout
+    assert "--aws-ips-only --include-nat" in chosen.stdout
+    assert "--include-aws-ips" in included.stdout and "--pqc-only" not in included.stdout
+    assert all(
+        option in helped.stdout
+        for option in ("--aws-ips-only", "--include-aws-ips", "--include-nat")
+    )

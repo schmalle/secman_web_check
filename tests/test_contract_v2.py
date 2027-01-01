@@ -329,3 +329,52 @@ def test_audit_import_adds_typed_fields_only_for_contract_2() -> None:
 
     assert body(True)["validation"] == "CONFIRMED"
     assert "validation" not in body(False)
+
+
+@pytest.mark.parametrize(
+    ("selection", "extra"),
+    [
+        (None, {}),
+        ({}, {}),
+        (
+            {"awsIps": "only", "includeUnscannable": "true"},
+            {"awsIps": "only", "includeUnscannable": "true"},
+        ),
+    ],
+)
+def test_scan_target_filters_are_sent_only_when_chosen(selection, extra) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert dict(request.url.params) == {"mode": "pqc", "page": "0", "size": "100", **extra}
+        return httpx.Response(200, json={"content": [], "totalPages": 0})
+
+    assert _client(handler).list_scan_targets("pqc", selection=selection) == []
+
+
+# SecMan leaves an empty list out of the JSON altogether.
+@pytest.mark.parametrize(
+    "empty",
+    [
+        {"totalElements": 0, "totalPages": 0},
+        {"totalPages": 0},
+        {"totalElements": 0, "totalPages": 1},
+    ],
+)
+@pytest.mark.parametrize("listing", ["scan_targets", "subjects"])
+def test_a_page_without_content_is_empty_when_it_reports_no_elements(listing, empty) -> None:
+    client = _client(lambda _request: httpx.Response(200, json=empty))
+
+    rows = client.list_scan_targets("pqc") if listing == "scan_targets" else client.list_subjects(1)
+
+    assert rows == []
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [{"totalElements": 2, "totalPages": 1}, {"totalPages": 1}, {}, {"totalElements": 0}],
+)
+@pytest.mark.parametrize("listing", ["scan_targets", "subjects"])
+def test_missing_content_is_an_error_when_elements_are_reported(listing, broken) -> None:
+    client = _client(lambda _request: httpx.Response(200, json=broken))
+
+    with pytest.raises(SecmanIntegrationError, match="invalid response"):
+        client.list_scan_targets("pqc") if listing == "scan_targets" else client.list_subjects(1)
