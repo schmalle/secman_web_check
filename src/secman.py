@@ -152,6 +152,16 @@ def pqc_endpoint(target_url: str) -> str:
     return f"https://{authority}:{parts.port or 443}/"
 
 
+def _page_content(payload: Any) -> Any:
+    """Rows of one page. SecMan leaves an empty list out, so accept that only for an empty page."""
+    if "content" in payload:
+        return payload["content"]
+    reported = payload["totalElements"] if "totalElements" in payload else payload["totalPages"]
+    if reported != 0:
+        raise KeyError("content")
+    return []
+
+
 class IntegrationClient:
     """Authenticated client for subject discovery and atomic run submission."""
 
@@ -245,15 +255,21 @@ class IntegrationClient:
         version = (self.capabilities() or {}).get("contractVersion")
         return version if isinstance(version, int) else 1
 
-    def list_scan_targets(self, mode: str, *, size: int = 100) -> list[dict[str, Any]]:
-        """Web assets SecMan knows, visible to this user (contract version 2)."""
+    def list_scan_targets(
+        self, mode: str, *, size: int = 100, selection: Mapping[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Web assets SecMan knows, visible to this user (contract version 2).
+
+        ``selection`` adds the ``awsIps`` and ``includeUnscannable`` filters. An older
+        SecMan ignores them.
+        """
         rows: list[dict[str, Any]] = []
         page = 0
         while True:
             response = self._get(
                 "/api/integrations/v1/scan-targets",
                 "scan target discovery",
-                {"mode": mode, "page": page, "size": size},
+                {"mode": mode, "page": page, "size": size, **(selection or {})},
             )
             if response.status_code != 200:
                 raise SecmanIntegrationError(
@@ -261,7 +277,7 @@ class IntegrationClient:
                 )
             try:
                 payload = response.json()
-                rows.extend(dict(row) for row in payload["content"])
+                rows.extend(dict(row) for row in _page_content(payload))
                 total_pages = int(payload["totalPages"])
             except (KeyError, TypeError, ValueError) as error:
                 raise SecmanIntegrationError(
@@ -310,7 +326,7 @@ class IntegrationClient:
                 )
             try:
                 payload = response.json()
-                subjects.extend(IntegrationSubject.from_api(row) for row in payload["content"])
+                subjects.extend(IntegrationSubject.from_api(row) for row in _page_content(payload))
                 total_pages = int(payload["totalPages"])
             except (KeyError, TypeError, ValueError) as error:
                 raise SecmanIntegrationError(

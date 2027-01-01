@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -10,6 +11,7 @@ from secman_web_check.cli import app
 from secman_web_check.integration_outbox import DeliveryError
 from secman_web_check.models import ScanRun, TargetResult, TargetStatus
 from secman_web_check.recurring import load_exclusions
+from secman_web_check.secman import IntegrationClient
 from secman_web_check.targets import TargetError
 
 
@@ -18,6 +20,7 @@ class _SecMan:
         self.rows, self.version, self.failure = rows, version, failure
         self.uploads: list[dict] = []
         self.modes: list[str] = []
+        self.selections: list[dict] = []
 
     def __call__(self):
         return self
@@ -34,8 +37,9 @@ class _SecMan:
     def contract_version(self):
         return self.version
 
-    def list_scan_targets(self, mode):
+    def list_scan_targets(self, mode, *, selection=None):
         self.modes.append(mode)
+        self.selections.append(selection)
         return self.rows
 
     def submit_direct_run(self, body):
@@ -281,3 +285,109 @@ def test_screenshots_are_uploaded_only_on_request(monkeypatch, tmp_path, enabled
     _push_direct_to_secman(run, "visual", allow_resolution=False, screenshots=enabled)
 
     assert ("screenshots" in secman.uploads[0]) is enabled
+
+
+def _aws_rows() -> list[dict]:
+    """Made-up addresses; nothing is contacted because the scan is replaced."""
+    return [
+        {"assetId": 1, "url": "https://5.6.7.8/", "kind": "AWS_IP"},
+        {"assetId": 2, "url": "https://[2a00:5678::1]/", "kind": "AWS_IP"},
+    ]
+
+
+def test_aws_address_targets_keep_their_literal_urls(monkeypatch, tmp_path):
+    secman = _SecMan(_aws_rows())
+
+    result, batches = _run(monkeypatch, tmp_path, secman, "--aws-ips-only")
+
+    assert result.exit_code == 0, result.output
+    assert batches == [2]
+    assert {body["assetId"]: body["targetUrl"] for body in secman.uploads} == {
+        1: "https://5.6.7.8/",
+        2: "https://[2a00:5678::1]/",
+    }
+
+
+@pytest.mark.parametrize(
+    ("options", "selection"),
+    [
+        ((), {}),
+        (("--aws-ips-only",), {"awsIps": "only"}),
+        (("--include-aws-ips",), {"awsIps": "include"}),
+        (("--include-nat",), {"includeUnscannable": "true"}),
+        (("--aws-ips-only", "--include-nat"), {"awsIps": "only", "includeUnscannable": "true"}),
+    ],
+)
+def test_aws_options_become_scan_target_filters(monkeypatch, tmp_path, options, selection):
+    secman = _SecMan(_aws_rows())
+
+    result, _batches = _run(monkeypatch, tmp_path, secman, *options)
+
+    assert result.exit_code == 0, result.output
+    assert secman.selections == [selection]
+
+
+@pytest.mark.parametrize("kind", [None, "WEB"])
+def test_aws_only_refuses_other_targets_before_any_contact(monkeypatch, tmp_path, kind):
+    other = {"assetId": 3, "url": "https://h3.example.com/"}
+    if kind:
+        other["kind"] = kind
+    secman = _SecMan([*_aws_rows(), other])
+    resolved: list[str] = []
+    monkeypatch.setattr(
+        "secman_web_check.cli.split_skipped",
+        lambda *args, **kwargs: resolved.append("resolved"),
+    )
+
+    result, batches = _run(monkeypatch, tmp_path, secman, "--aws-ips-only")
+
+    assert result.exit_code == 2, result.output
+    assert "Upgrade the SecMan backend" in " ".join(result.output.split())
+    assert batches == [] and resolved == [] and secman.uploads == []
+
+
+def test_old_server_rows_without_kind_are_fine_without_aws_only(monkeypatch, tmp_path):
+    result, batches = _run(monkeypatch, tmp_path, _SecMan(_rows(2)), "--include-aws-ips")
+
+    assert result.exit_code == 0, result.output
+    assert batches == [2]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--aws-ips-only"],
+        ["--include-aws-ips"],
+        ["--include-nat"],
+        ["--targets-from-secman-assets", "--push-to-secman", "--secman-direct",
+         "--aws-ips-only", "--include-aws-ips"],
+    ],
+)  # fmt: skip
+def test_contradictory_aws_options_are_refused(arguments):
+    target = [] if "--targets-from-secman-assets" in arguments else ["https://h1.example.com/"]
+
+    result = CliRunner().invoke(app, ["scan", *target, *arguments])
+
+    assert result.exit_code == 2
+    assert "--aws-ips-only" in result.output
+
+
+def test_an_empty_aws_target_list_is_nothing_to_scan(monkeypatch, tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/capabilities"):
+            return httpx.Response(200, json={"contractVersion": 2})
+        assert request.url.params["awsIps"] == "only"
+        return httpx.Response(200, json={"page": 0, "totalElements": 0, "totalPages": 0})
+
+    def client() -> IntegrationClient:
+        secman = IntegrationClient("https://secman.example.test", "token")
+        secman._client = httpx.Client(
+            base_url="https://secman.example.test", transport=httpx.MockTransport(handler)
+        )
+        return secman
+
+    result, batches = _run(monkeypatch, tmp_path, client, "--aws-ips-only")
+
+    assert result.exit_code == 0, result.output
+    assert "Nothing to scan" in result.output
+    assert batches == []

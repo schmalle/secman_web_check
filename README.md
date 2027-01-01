@@ -239,6 +239,10 @@ It asks SecMan for all assets with a URL, checks post-quantum TLS readiness and 
 result for each asset. Cron, systemd and launchd examples are in `examples/schedule/`. See
 [recurring checks](docs/SECMAN.md#recurring-checks-of-every-secman-web-asset).
 
+AWS public IPs imported into SecMan are part of the post-quantum probe. `--aws-ips-only`,
+`--include-aws-ips` and `--include-nat` select them; see
+[AWS public IPs](docs/SECMAN.md#aws-public-ips).
+
 ### Example scripts
 
 Each prints its usage with `--help`:

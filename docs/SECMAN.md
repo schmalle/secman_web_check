@@ -87,7 +87,7 @@ or when no probe ran; `endpoint` is `https://host:port/`).
 | 400 | invalid body (mode, URL, account number, pqc fields) | permanent; record blocked |
 | 403 | role is not ADMIN/VULN, or the mode's system scanner is disabled | permanent |
 | 404 | non-admin caller cannot see the host (or no such asset) | permanent |
-| 409 | ambiguous asset match, stale snapshot, or `runKey` reused with different content | permanent |
+| 409 | ambiguous asset match, stale snapshot, retired AWS address, or `runKey` reused with different content | permanent |
 | 408, 429, 5xx, network error | transient | retried with backoff (`Retry-After` honoured) |
 
 ### Durable delivery
@@ -118,6 +118,7 @@ with integration contract version 2 and a user with the `ADMIN` or `VULN` role.
 ./scripts/scan-recurring.sh --secret-id prod/secman/web-check               # AWS Secrets Manager
 ./scripts/scan-recurring.sh --env-file FILE --exclude-hosts-file exclude.txt
 ./scripts/scan-recurring.sh --env-file FILE --dry-run                       # print the command only
+./scripts/scan-recurring.sh --env-file FILE --aws-ips-only                  # imported AWS public IPs
 ```
 
 The Proton Pass file holds `SECMAN_URL`, `SECMAN_USERNAME` and `SECMAN_PASSWORD` as
@@ -165,6 +166,31 @@ do not change the exit code. The run prints how many there were. A target with a
 is not uploaded.
 
 Schedule examples for cron, systemd and launchd are in `examples/schedule/`.
+
+### AWS public IPs
+
+SecMan can hold a register of AWS public IPs (see `AWS_PUBLIC_IPS.md` in SecMan). Each address
+is a target such as `https://5.6.7.8/`.
+
+| Run | Imported addresses |
+|---|---|
+| default (`--pqc-only`) | included |
+| `--security` and other modes | left out, unless `--include-aws-ips` or `--aws-ips-only` |
+
+```bash
+./scripts/scan-recurring.sh --env-file FILE --aws-ips-only          # only the addresses
+./scripts/scan-recurring.sh --env-file FILE --security --include-aws-ips
+./scripts/scan-recurring.sh --env-file FILE --include-nat           # NAT gateways too
+```
+
+- Addresses marked as NAT gateway are left out by default; they accept no incoming connections.
+  Retired addresses are never returned.
+- An older SecMan ignores these filters. `--aws-ips-only` then stops with exit 2 before any
+  target is contacted; `--include-aws-ips` and `--include-nat` have no effect there.
+- Only port 443 is checked. A bare address sends no host name, so a load balancer or virtual
+  host can answer differently than it does for its name, and the security check often reports a
+  certificate name mismatch.
+- `--exclude-hosts-file` takes IPv4 addresses. It cannot express an IPv6 address yet.
 
 ## What is uploaded (contract version 2)
 
@@ -432,8 +458,8 @@ proof that an approved baseline ran. Live passive uploads require a nonempty
 approved profile hash matching the recomputed manifest. Imported asset IDs must
 also match the target URL/hostname and supplied account.
 
-For an irrecoverable blocked request (for example a late snapshot rejected with
-409), inspect `delivery status`, then run
+For an irrecoverable blocked request (for example a late snapshot, or a
+result for an AWS address retired during the scan, rejected with 409), inspect `delivery status`, then run
 `secman-web-check delivery quarantine --delivery-id ID`. This retains the
 request and error locally but allows later deliveries to proceed. Quarantine
 only after deciding that this request should never be retried; it is not an

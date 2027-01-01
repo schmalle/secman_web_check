@@ -330,7 +330,26 @@ def _push_direct_to_secman(
     return sum(record["body"]["status"] in INCOMPLETE_STATUSES for record in records)
 
 
-def _asset_mode_targets(mode: str, exclude_file: Path | None) -> AssetTargets:
+def _aws_ip_selection(
+    from_assets: bool, only: bool, include: bool, include_nat: bool
+) -> dict[str, str]:
+    """Scan-target filters for the AWS public IP options; empty without them."""
+    if not from_assets and (only or include or include_nat):
+        raise typer.BadParameter(
+            "--aws-ips-only, --include-aws-ips and --include-nat require "
+            "--targets-from-secman-assets"
+        )
+    if only and include:
+        raise typer.BadParameter("--aws-ips-only cannot be combined with --include-aws-ips")
+    selection = {"awsIps": "only" if only else "include"} if only or include else {}
+    if include_nat:
+        selection["includeUnscannable"] = "true"
+    return selection
+
+
+def _asset_mode_targets(
+    mode: str, exclude_file: Path | None, selection: dict[str, str]
+) -> AssetTargets:
     exclusions = load_exclusions(exclude_file) if exclude_file else Exclusions()
     with _integration_client() as client:
         version = client.contract_version()
@@ -339,7 +358,14 @@ def _asset_mode_targets(mode: str, exclude_file: Path | None) -> AssetTargets:
                 "--targets-from-secman-assets needs SecMan integration contract version 2, "
                 f"but this server reports version {version}. Upgrade the SecMan backend first."
             )
-        found = asset_targets(client.list_scan_targets(mode), exclusions, tls_only=mode == "pqc")
+        rows = client.list_scan_targets(mode, selection=selection)
+        # An older SecMan ignores the filter and returns every web asset: contact none of them.
+        if selection.get("awsIps") == "only" and any(row.get("kind") != "AWS_IP" for row in rows):
+            raise SecmanIntegrationError(
+                "--aws-ips-only needs a SecMan that marks AWS public IPs, but this server "
+                "returned other targets. Upgrade the SecMan backend first."
+            )
+        found = asset_targets(rows, exclusions, tls_only=mode == "pqc")
     error_console.print(
         f"SecMan assets: {len(found.targets)} to scan, {found.excluded} excluded, "
         f"{len(found.invalid)} with an unusable URL"
@@ -524,6 +550,29 @@ def scan(
             help="With --targets-from-secman-assets: one host or *.suffix per line to leave out.",
         ),
     ] = None,
+    aws_ips_only: Annotated[
+        bool,
+        typer.Option(
+            "--aws-ips-only",
+            help="With --targets-from-secman-assets: only the imported AWS public IPs.",
+        ),
+    ] = False,
+    include_aws_ips: Annotated[
+        bool,
+        typer.Option(
+            "--include-aws-ips",
+            help="With --targets-from-secman-assets: also the imported AWS public IPs "
+            "(the server default for --pqc-only).",
+        ),
+    ] = False,
+    include_nat: Annotated[
+        bool,
+        typer.Option(
+            "--include-nat",
+            help="With --targets-from-secman-assets: also addresses marked as not scannable, "
+            "such as NAT gateways.",
+        ),
+    ] = False,
     upload_screenshots: Annotated[
         bool,
         typer.Option(
@@ -785,6 +834,9 @@ def scan(
     ] = "high",
 ) -> None:
     """Scan one target or a target file and produce normalized reports."""
+    aws_selection = _aws_ip_selection(
+        targets_from_secman_assets, aws_ips_only, include_aws_ips, include_nat
+    )
     if targets_from_secman_assets:
         if any((target, targets_file, targets_csv, targets_from_secman, targets_from_crtsh)):
             raise typer.BadParameter(
@@ -1013,7 +1065,7 @@ def scan(
                 asset_mode = "visual"
             else:
                 asset_mode = "security-extended" if extended else "security"
-            asset_list = _asset_mode_targets(asset_mode, exclude_hosts_file)
+            asset_list = _asset_mode_targets(asset_mode, exclude_hosts_file, aws_selection)
             targets = asset_list.targets
             # Targets are already filtered; this also covers redirects and follow-up requests.
             scan_config = replace(scan_config, exclusions=asset_list.exclusions)

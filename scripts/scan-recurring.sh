@@ -4,7 +4,8 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 usage="usage: $0 (--env-file FILE | --secret-id ID [--region R]) [--exclude-hosts-file FILE]
-       [--output-dir DIR] [--security] [--dry-run] [-- SCAN_OPTIONS...]"
+       [--output-dir DIR] [--security] [--aws-ips-only | --include-aws-ips] [--include-nat]
+       [--dry-run] [-- SCAN_OPTIONS...]"
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   cat <<TEXT
@@ -12,6 +13,11 @@ $usage
 
 Targets come from SecMan (all assets with a URL). The default check is the post-quantum TLS
 probe; --security runs the passive baseline scan instead. No active checks are added.
+
+AWS public IPs imported into SecMan are part of the TLS probe and not of --security:
+  --aws-ips-only     only those addresses (needs a SecMan that knows them)
+  --include-aws-ips  also those addresses, for --security
+  --include-nat      also addresses marked as not scannable, such as NAT gateways
 
 Credentials are read at run time from one of:
   --env-file FILE   Proton Pass: SECMAN_URL, SECMAN_USERNAME, SECMAN_PASSWORD as pass://
@@ -45,6 +51,7 @@ region="${SECMAN_WEB_CHECK_AWS_REGION:-}"
 exclude=
 output_dir="${SECMAN_WEB_CHECK_OUTPUT_DIR:-$HOME/.local/state/secman-web-check/recurring}"
 mode=(--pqc-only)
+aws=()
 dry_run=0
 while [[ $# -gt 0 && $1 != -- ]]; do
   case $1 in
@@ -61,6 +68,10 @@ while [[ $# -gt 0 && $1 != -- ]]; do
       ;;
     --security)
       mode=()
+      shift
+      ;;
+    --aws-ips-only | --include-aws-ips | --include-nat)
+      aws+=("$1")
       shift
       ;;
     --dry-run)
@@ -81,7 +92,7 @@ fi
 
 scan=(
   --targets-from-secman-assets --push-to-secman --secman-direct --fail-on none --summary
-  --format json --output-dir "$output_dir" ${mode[@]+"${mode[@]}"}
+  --format json --output-dir "$output_dir" ${mode[@]+"${mode[@]}"} ${aws[@]+"${aws[@]}"}
 )
 [[ -n $exclude ]] && scan+=(--exclude-hosts-file "$exclude")
 scan+=("$@")

@@ -37,6 +37,17 @@ Exactly one target source is required:
 `--exclude-hosts-file PATH` (one host or `*.suffix` per line) applies to
 `--targets-from-secman-assets` only.
 
+These options also need `--targets-from-secman-assets`. They select the AWS public IPs
+imported into SecMan, see [SECMAN.md](SECMAN.md#aws-public-ips):
+
+| Option | Effect |
+|---|---|
+| `--aws-ips-only` | Only the imported addresses. Stops before any contact if the server returns another target |
+| `--include-aws-ips` | Also the imported addresses; already the server default for `--pqc-only` |
+| `--include-nat` | Also addresses marked as not scannable, such as NAT gateways |
+
+`--aws-ips-only` and `--include-aws-ips` cannot be combined.
+
 ### Certificate Transparency discovery (`--targets-from-crtsh`)
 
 `--targets-from-crtsh example.com` queries `https://crt.sh/?q=%25.example.com&output=json&exclude=expired`
