@@ -62,12 +62,18 @@ class Outbox:
             next_attempt REAL NOT NULL DEFAULT 0, error TEXT, acknowledgement TEXT,
             created REAL NOT NULL)""")
         self.db.commit()
-        self._upgrade()
+        try:
+            self._upgrade()
+        except sqlite3.Error as error:
+            self.db.close()
+            raise ValueError("Delivery queue is busy or unreadable; try again") from error
 
     def _upgrade(self) -> None:
         """Bring older queues up to date and drop delivered data that is no longer needed."""
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(delivery)")}
         with self.db:
+            # The write lock comes first: two processes may open an old queue at once.
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(delivery)")}
             if "delivered_at" not in columns:
                 self.db.execute("ALTER TABLE delivery ADD COLUMN delivered_at REAL")
             self.db.execute(

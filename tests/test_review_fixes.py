@@ -307,3 +307,18 @@ def test_excluded_hosts_are_handed_to_the_scan(monkeypatch, tmp_path):
 
     assert result.exit_code == 0, result.output
     assert seen[0].exclusions.excludes("keep-out.example.com")
+
+
+def test_a_locked_queue_is_reported_as_a_value_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    from secman_web_check.integration_outbox import Outbox
+
+    Outbox(tmp_path / "queue").close()
+    connect = sqlite3.connect
+    holder = connect(tmp_path / "queue" / "delivery.sqlite", isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(sqlite3, "connect", lambda path, timeout: connect(path, timeout=0.05))
+    with pytest.raises(ValueError, match="busy"):
+        Outbox(tmp_path / "queue")
+    holder.close()
